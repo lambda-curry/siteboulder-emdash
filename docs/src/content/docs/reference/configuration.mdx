@@ -346,6 +346,19 @@ emdash({
 
 Production URLs must use HTTPS; HTTP is accepted only for `localhost` and `127.0.0.1` during development. Keep this option until every Marketplace plugin has been replaced or uninstalled, then remove it. Follow [Migrate from Marketplace](/plugins/migrate-from-marketplace/) for the complete procedure.
 
+### `hostPlugins`
+
+**Optional.** Lets the application that hosts the site install sandboxed plugins at runtime, without rebuilding the site. Defaults to `false`. It requires a `sandboxRunner`.
+
+```js
+emdash({
+	hostPlugins: true,
+	sandboxRunner: sandbox(),
+});
+```
+
+Server code calls `locals.emdash.checkHostPlugin()`, `installHostPlugin()` and `uninstallHostPlugin()` with a plugin CLI build: the `manifest.json` object and `plugin.mjs` as `backendCode`. A check validates the bundle and reports capability, public-route and MCP tool changes without writing anything. Install and uninstall take the version the host expects to be installed and fail with `VERSION_CONFLICT` if it changed. A stored version's bytes cannot change, a version that fails to load or whose storage indexes cannot be built is rolled back, and uninstalling keeps the plugin's stored data unless `deleteData` is set. The admin lists these plugins without update or uninstall actions.
+
 ### `fonts`
 
 **Optional.** Admin UI font configuration.
