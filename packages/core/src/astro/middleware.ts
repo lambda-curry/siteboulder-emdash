@@ -1347,6 +1347,12 @@ export const onRequest = defineMiddleware(async (context, next) => {
 
 					// Sync registry plugin states (after install/update/uninstall)
 					syncRegistryPlugins: runtime.syncRegistryPlugins.bind(runtime),
+
+					// Sandboxed plugins installed by the hosting application
+					syncHostPlugins: runtime.syncHostPlugins.bind(runtime),
+					checkHostPlugin: runtime.checkHostPlugin.bind(runtime),
+					installHostPlugin: runtime.installHostPlugin.bind(runtime),
+					uninstallHostPlugin: runtime.uninstallHostPlugin.bind(runtime),
 					runPluginInstallLifecycle: runtime.runPluginInstallLifecycle.bind(runtime),
 					runPluginActivateLifecycle: runtime.runPluginActivateLifecycle.bind(runtime),
 					runPluginUninstallLifecycle: runtime.runPluginUninstallLifecycle.bind(runtime),

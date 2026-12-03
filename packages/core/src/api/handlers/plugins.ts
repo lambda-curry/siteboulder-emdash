@@ -6,9 +6,18 @@ import type { Kysely } from "kysely";
 
 import type { Database } from "../../database/types.js";
 import type { SandboxedPluginEntry } from "../../emdash-runtime.js";
-import { PluginStateRepository, type PluginState, type PluginStatus } from "../../plugins/state.js";
+import {
+	PluginStateRepository,
+	type PluginSource,
+	type PluginState,
+	type PluginStatus,
+} from "../../plugins/state.js";
 import type { ResolvedPlugin } from "../../plugins/types.js";
 import type { ApiResult } from "../types.js";
+
+function isRuntimeInstalledSource(source: PluginSource): boolean {
+	return source === "marketplace" || source === "registry" || source === "host";
+}
 
 export interface PluginInfo {
 	id: string;
@@ -17,7 +26,7 @@ export interface PluginInfo {
 	package?: string;
 	enabled: boolean;
 	status: PluginStatus;
-	source?: "config" | "marketplace" | "registry";
+	source?: "config" | "marketplace" | "registry" | "host";
 	/** True for statically-sandboxed plugins (registered via `sandboxed: []`) */
 	sandboxed?: boolean;
 	marketplaceVersion?: string;
@@ -182,10 +191,10 @@ export async function handlePluginList(
 			items.push(buildSandboxedPluginInfo(entry, stateMap.get(entry.id) ?? null));
 		}
 
-		// Include runtime-installed plugins (marketplace or registry) that
-		// aren't in the configured plugins list.
+		// Include runtime-installed plugins (marketplace, registry or host)
+		// that aren't in the configured plugins list.
 		for (const state of allStates) {
-			if (state.source !== "marketplace" && state.source !== "registry") continue;
+			if (!isRuntimeInstalledSource(state.source)) continue;
 			if (configuredIds.has(state.pluginId)) continue;
 
 			items.push(buildStateOnlyPluginInfo(state, marketplaceUrl, runtimeSettingsSchemaLookup));
@@ -239,7 +248,7 @@ export async function handlePluginGet(
 		}
 
 		const state = await stateRepo.get(pluginId);
-		if (state && (state.source === "marketplace" || state.source === "registry")) {
+		if (state && isRuntimeInstalledSource(state.source)) {
 			return {
 				success: true,
 				data: {
@@ -333,11 +342,11 @@ export async function handlePluginEnable(
 			return { success: true, data: { item: buildSandboxedPluginInfo(sandboxed, state) } };
 		}
 
-		// Runtime-installed plugin (marketplace or registry): only
+		// Runtime-installed plugin (marketplace, registry or host): only
 		// addressable through the state row. Fall back to the existing
 		// version recorded there.
 		const existing = await stateRepo.get(pluginId);
-		if (!existing || (existing.source !== "marketplace" && existing.source !== "registry")) {
+		if (!existing || !isRuntimeInstalledSource(existing.source)) {
 			return {
 				success: false,
 				error: { code: "NOT_FOUND", message: `Plugin not found: ${pluginId}` },
@@ -381,7 +390,7 @@ export async function handlePluginDisable(
 		}
 
 		const existing = await stateRepo.get(pluginId);
-		if (!existing || (existing.source !== "marketplace" && existing.source !== "registry")) {
+		if (!existing || !isRuntimeInstalledSource(existing.source)) {
 			return {
 				success: false,
 				error: { code: "NOT_FOUND", message: `Plugin not found: ${pluginId}` },

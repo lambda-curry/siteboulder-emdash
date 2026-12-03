@@ -221,23 +221,23 @@ function validateBundleIdentity(
 	return null;
 }
 
-/** Store a plugin bundle's files in site-local R2 storage */
 /**
  * Storage source for an installed plugin bundle. Determines the R2
- * key prefix and is used to keep marketplace and registry installs
+ * key prefix and is used to keep marketplace, registry and host installs
  * cleanly separated in object listings.
  */
-export type PluginBundleSource = "marketplace" | "registry";
+export type PluginBundleSource = "marketplace" | "registry" | "host";
 
 function bundlePrefix(source: PluginBundleSource, pluginId: string, version: string): string {
 	return `${source}/${pluginId}/${version}`;
 }
 
+/** Store a plugin bundle's files in site-local R2 storage */
 export async function storeBundleInR2(
 	storage: Storage,
 	pluginId: string,
 	version: string,
-	bundle: PluginBundle,
+	bundle: Pick<PluginBundle, "manifest" | "backendCode" | "adminCode">,
 	source: PluginBundleSource = "marketplace",
 ): Promise<void> {
 	validatePluginIdentifier(pluginId, "plugin ID");
@@ -299,7 +299,13 @@ export async function loadBundleFromR2(
 		const backendCode = await streamToText(backendResult.body);
 		const parsed: unknown = JSON.parse(manifestText);
 		const result = pluginManifestSchema.safeParse(parsed);
-		if (!result.success) return null;
+		if (!result.success) {
+			console.warn(
+				`EmDash: Plugin bundle ${prefix} has an invalid manifest:`,
+				result.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`),
+			);
+			return null;
+		}
 		const manifest = reconcileManifestAccess(result.data);
 		warnDeprecatedPluginCapabilities(manifest.id, manifest.capabilities);
 
