@@ -70,6 +70,7 @@ declare global {
 const ROLE_ADMIN = 50;
 const MCP_ENDPOINT_PATH = "/_emdash/api/mcp";
 const OAUTH_CONSENT_ROUTE = "/_emdash/oauth/authorize";
+const SNAPSHOT_ROUTE = "/_emdash/api/snapshot";
 const COMMENT_SUBMISSION_PATH = /^\/_emdash\/api\/comments\/[^/]+\/[^/]+\/?$/;
 
 function isUnsafeMethod(method: string): boolean {
@@ -128,7 +129,7 @@ const PUBLIC_API_EXACT = new Set([
 	"/_emdash/api/health",
 	"/_emdash/api/site/domain-proof",
 	"/_emdash/api/oauth/token",
-	"/_emdash/api/snapshot",
+	SNAPSHOT_ROUTE,
 	"/_emdash/api/visual-editing/toolbar-labels",
 	// Public site search — read-only. Unauthenticated callers only see
 	// published content: /search forces status='published' without the
@@ -251,6 +252,21 @@ export const onRequest = defineMiddleware(async (context, next) => {
 			if (csrfError) return csrfError;
 		}
 		if (method === "POST" && COMMENT_SUBMISSION_PATH.test(pathname)) {
+			return handlePublicRouteAuth(context, next);
+		}
+		if (stripTrailingSlash(pathname) === SNAPSHOT_ROUTE) {
+			const { emdash } = context.locals;
+			const mode = getAuthMode(emdash?.config);
+			if (
+				emdash?.db &&
+				mode.type === "external" &&
+				isSubjectIdentityMode(mode.config) &&
+				!(import.meta.env.DEV && devServer)
+			) {
+				// The endpoint verifies signed preview requests and limits them to published content.
+				if (context.request.headers.has("X-Preview-Signature")) return next();
+				return handleExternalAuth(context, next, emdash, mode, true);
+			}
 			return handlePublicRouteAuth(context, next);
 		}
 		// Search filters drafts by permission, so resolve the session user when

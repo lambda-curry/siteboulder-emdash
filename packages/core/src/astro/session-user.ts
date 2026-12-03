@@ -32,9 +32,7 @@ type SessionUser = App.SessionData["user"];
  *     protected ones). It can only ever drop privileges for that one request,
  *     never grant them.
  *
- * Used by every session read on the request path: the main middleware (the
- * first read on a session-bearing request), the auth middleware, and the
- * preview-snapshot route (which bypasses the auth middleware).
+ * Used by the main middleware and auth middleware to resolve request sessions.
  */
 export async function resolveSessionUser(
 	session: { get(key: "user"): Promise<SessionUser | undefined> } | undefined,

@@ -2,6 +2,8 @@ import type { Kysely } from "kysely";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { handleApiTokenCreate } from "../../../src/api/handlers/api-tokens.js";
+import { GET as getSnapshot } from "../../../src/astro/routes/api/snapshot.js";
+import { resolveSessionUser } from "../../../src/astro/session-user.js";
 import type { Database } from "../../../src/database/types.js";
 import { setupTestDatabase, teardownTestDatabase } from "../../utils/test-db.js";
 
@@ -136,6 +138,32 @@ describe("subject-based external authentication for platform-managed sites", () 
 			provider_account_id: "siteboulder-user-1",
 			user_id: user.id,
 		});
+	});
+
+	it("requires current provider membership for an editor's snapshot export", async () => {
+		const signedIn = await request(db, identity());
+		expect(signedIn.response.status).toBe(200);
+		const [{ id }] = await userRows(db);
+		const url = new URL("/_emdash/api/snapshot?drafts=true", "https://site-one.example.test");
+		const makeRequest = async () => {
+			const context = {
+				url,
+				request: new Request(url),
+				locals: { emdash: signedIn.locals.emdash },
+				session: signedIn.session,
+			} as Parameters<typeof onRequest>[0];
+			return onRequest(context, () => getSnapshot(context));
+		};
+		await vi.mocked(resolveSessionUser).withImplementation(
+			async () => ({ id }),
+			async () => {
+				const allowed = await makeRequest();
+				expect(allowed.status).toBe(200);
+				authenticate.mockRejectedValue(new Error("membership revoked"));
+				const denied = await makeRequest();
+				expect(denied.status).toBe(401);
+			},
+		);
 	});
 
 	it("keeps a linked subject findable when the provider reports a mixed-case email", async () => {
@@ -522,7 +550,6 @@ describe("subject-based external authentication for platform-managed sites", () 
 		expect(
 			((await publicPage(db, identity({ role: 40 }))).locals.user as { role: number }).role,
 		).toBe(40);
-		const { resolveSessionUser } = await import("../../../src/astro/session-user.js");
 		vi.mocked(resolveSessionUser).mockResolvedValue({ id: linked.id } as never);
 		try {
 			const anonymous = await publicPage(db, new Error("No verified Site Boulder CMS identity"));
