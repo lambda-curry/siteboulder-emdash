@@ -55,7 +55,7 @@ async function request(
 		},
 	};
 	const url = new URL("/_emdash/api/plugins/inquiries/list", "https://site-one.example.test");
-	const session = { get: vi.fn(async () => null), set: vi.fn() };
+	const session = { get: vi.fn(async () => null), set: vi.fn(), regenerate: vi.fn(async () => {}) };
 	const response = await onRequest(
 		{
 			request: new Request(url),
@@ -86,7 +86,7 @@ async function publicPage(db: Kysely<Database>, assertion: Identity | Error) {
 		},
 	};
 	const url = new URL("/blog/field-notes", "https://site-one.example.test");
-	const session = { get: vi.fn(async () => null), set: vi.fn() };
+	const session = { get: vi.fn(async () => null), set: vi.fn(), regenerate: vi.fn(async () => {}) };
 	const response = await onRequest(
 		{
 			request: new Request(url),
@@ -323,7 +323,11 @@ describe("subject-based external authentication for platform-managed sites", () 
 					request: new Request(url, { headers: { Authorization: "Bearer " + token } }),
 					url,
 					locals,
-					session: { get: vi.fn(async () => null), set: vi.fn() },
+					session: {
+						get: vi.fn(async () => null),
+						set: vi.fn(),
+						regenerate: vi.fn(async () => {}),
+					},
 					redirect: vi.fn(),
 				} as never,
 				async () => new Response("ok"),
@@ -425,7 +429,7 @@ describe("subject-based external authentication for platform-managed sites", () 
 			request: new Request(browserUrl),
 			url: browserUrl,
 			locals,
-			session: { get: vi.fn(async () => null), set: vi.fn() },
+			session: { get: vi.fn(async () => null), set: vi.fn(), regenerate: vi.fn(async () => {}) },
 			redirect: vi.fn(),
 		};
 		const redirected = await onRequest(context as never, async () => new Response("ok"));

@@ -741,10 +741,10 @@ async function handleExternalAuth(
 			const firstAdmin = subjectIdentity
 				? null
 				: await createFirstAdmin(emdash.db, {
-				email: authResult.email,
-				name: authResult.name,
-				emailVerified: true,
-			});
+						email: authResult.email,
+						name: authResult.name,
+						emailVerified: true,
+					});
 			const isFirstUser = firstAdmin !== null;
 			const role = isFirstUser ? ROLE_ADMIN : toRoleLevel(authResult.role);
 
