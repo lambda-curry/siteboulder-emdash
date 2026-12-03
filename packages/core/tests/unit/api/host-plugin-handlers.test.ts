@@ -54,7 +54,14 @@ const runner = { isAvailable: () => true } as unknown as SandboxRunner;
 
 function bundle(
 	version: string,
-	opts: { code?: string; publicRoutes?: string[]; capabilities?: string[]; tools?: string[] } = {},
+	opts: {
+		code?: string;
+		adminCode?: string;
+		publicRoutes?: string[];
+		capabilities?: string[];
+		tools?: string[];
+		uniqueIndexes?: string[];
+	} = {},
 ): HostPluginBundle {
 	const publicRoutes = opts.publicRoutes ?? ["submit"];
 	return {
@@ -63,7 +70,12 @@ function bundle(
 			version,
 			capabilities: opts.capabilities ?? [],
 			allowedHosts: [],
-			storage: { inquiries: { indexes: ["createdAt"] } },
+			storage: {
+				inquiries: {
+					indexes: ["createdAt"],
+					...(opts.uniqueIndexes ? { uniqueIndexes: opts.uniqueIndexes } : {}),
+				},
+			},
 			hooks: [],
 			routes: [
 				...publicRoutes.map((name) => ({ name, public: true })),
@@ -86,6 +98,7 @@ function bundle(
 				: {}),
 		},
 		backendCode: opts.code ?? `export default { version: "${version}" };`,
+		...(opts.adminCode !== undefined ? { adminCode: opts.adminCode } : {}),
 	};
 }
 
@@ -240,6 +253,78 @@ describe("host plugin handlers", () => {
 		expect(await install(bundle("1.0.0"), "1.0.0")).toMatchObject({
 			success: false,
 			error: { code: "PLUGIN_ID_CONFLICT" },
+		});
+	});
+	it("destroys nothing when a concurrent upgrade wins the uninstall", async () => {
+		await install(bundle("1.0.0"), null);
+		const records = new PluginStorageRepository(db, "inquiries", "inquiries", ["createdAt"]);
+		await records.put("a", { name: "Ada" });
+
+		const result = await handleHostPluginUninstall(db, storage, "inquiries", {
+			expectedVersion: "1.0.0",
+			deleteData: true,
+			beforeDelete: async () => {
+				expect(await install(bundle("2.0.0"), "1.0.0")).toMatchObject({ success: true });
+			},
+		});
+
+		expect(result).toMatchObject({ success: false, error: { code: "VERSION_CONFLICT" } });
+		expect((await states.get("inquiries"))?.version).toBe("2.0.0");
+		expect(await records.get("a")).toEqual({ name: "Ada" });
+		expect(
+			await db
+				.selectFrom("_plugin_indexes")
+				.select("index_name")
+				.where("plugin_id", "=", "inquiries")
+				.execute(),
+		).not.toEqual([]);
+		expect(storage.files.has("host/inquiries/2.0.0/backend.js")).toBe(true);
+	});
+
+	it("removes the bundle it stored when it loses the install race, so the version stays installable", async () => {
+		let raced = false;
+		const upload = storage.upload.bind(storage);
+		storage.upload = async (options) => {
+			if (!raced) {
+				raced = true;
+				await states.createActiveIfAbsent("inquiries", "0.9.0", "host");
+			}
+			return upload(options);
+		};
+
+		expect(await install(bundle("1.0.0"), null)).toMatchObject({
+			success: false,
+			error: { code: "VERSION_CONFLICT" },
+		});
+		expect(
+			[...storage.files.keys()].filter((key) => key.startsWith("host/inquiries/1.0.0/")),
+		).toEqual([]);
+
+		await states.delete("inquiries");
+		expect(await install(bundle("1.0.0", { code: "export default {};" }), null)).toMatchObject({
+			success: true,
+		});
+	});
+
+	it("reverts to the previous version when the new version's indexes cannot be built", async () => {
+		await install(bundle("1.0.0"), null);
+		const records = new PluginStorageRepository(db, "inquiries", "inquiries", ["createdAt"]);
+		await records.put("a", { email: "same@example.test" });
+		await records.put("b", { email: "same@example.test" });
+
+		const result = await install(bundle("2.0.0", { uniqueIndexes: ["email"] }), "1.0.0");
+
+		expect(result).toMatchObject({ success: false, error: { code: "INDEX_SYNC_FAILED" } });
+		expect((await states.get("inquiries"))?.version).toBe("1.0.0");
+		expect(storage.files.has("host/inquiries/2.0.0/backend.js")).toBe(false);
+	});
+
+	it("treats an empty admin bundle like none, so a repeat install is a no-op", async () => {
+		await install(bundle("1.0.0", { adminCode: "" }), null);
+
+		expect(await install(bundle("1.0.0", { adminCode: "" }), "1.0.0")).toMatchObject({
+			success: true,
+			data: { changed: false },
 		});
 	});
 });

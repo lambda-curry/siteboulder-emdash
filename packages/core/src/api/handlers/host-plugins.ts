@@ -49,6 +49,8 @@ export interface HostPluginOptions {
 	expectedVersion: string | null;
 	/** IDs owned by configured or build-time sandboxed plugins. */
 	reservedPluginIds?: ReadonlySet<string>;
+	/** Receives the state an install replaced, so a caller can roll back to exactly it. */
+	observePrevious?: (state: PluginState | null) => void;
 }
 
 export interface HostPluginChanges {
@@ -82,6 +84,7 @@ export interface HostPluginUninstallResult {
 interface Prepared {
 	manifest: PluginManifest;
 	existing: PluginState | null;
+	adminCode: string | undefined;
 	result: HostPluginCheckResult;
 }
 
@@ -123,6 +126,7 @@ async function prepare(
 	opts: HostPluginOptions,
 ): Promise<ApiResult<Prepared>> {
 	if (!storage) return failure("STORAGE_NOT_CONFIGURED", "Storage is required for host plugins");
+	if (bundle.adminCode === "") bundle = { ...bundle, adminCode: undefined };
 	if (
 		typeof bundle.backendCode !== "string" ||
 		bundle.backendCode.length === 0 ||
@@ -194,6 +198,7 @@ async function prepare(
 		data: {
 			manifest,
 			existing,
+			adminCode: bundle.adminCode,
 			result: {
 				pluginId: manifest.id,
 				version: manifest.version,
@@ -232,8 +237,13 @@ async function installHostPlugin(
 	}
 	const prepared = await prepare(db, storage, bundle, opts);
 	if (!prepared.success) return prepared;
-	const { manifest, existing, result } = prepared.data;
+	const { manifest, existing, adminCode, result } = prepared.data;
 	const repo = new PluginStateRepository(db);
+	opts.observePrevious?.(existing);
+	const removeUnreferencedUpload = async () => {
+		if (result.bundleStored || (await repo.get(manifest.id))?.version === manifest.version) return;
+		await deleteStoredVersions(storage!, manifest.id, (version) => version === manifest.version);
+	};
 
 	if (existing?.version === manifest.version && result.bundleStored) {
 		return {
@@ -247,7 +257,7 @@ async function installHostPlugin(
 			storage!,
 			manifest.id,
 			manifest.version,
-			{ manifest, backendCode: bundle.backendCode, adminCode: bundle.adminCode },
+			{ manifest, backendCode: bundle.backendCode, adminCode },
 			SOURCE,
 		);
 	}
@@ -262,12 +272,30 @@ async function installHostPlugin(
 			})
 		: await repo.createActiveIfAbsent(manifest.id, manifest.version, SOURCE);
 	if (!written) {
+		await removeUnreferencedUpload();
 		return failure("VERSION_CONFLICT", "The plugin changed while it was being installed", {
 			installedVersion: (await repo.get(manifest.id))?.version ?? null,
 		});
 	}
 
-	await syncDeclaredStorageIndexes(db, [manifest]);
+	const synced = await syncDeclaredStorageIndexes(db, [manifest]);
+	if (!synced.ok) {
+		const reverted = existing
+			? await repo.restoreIfVersion(manifest.version, existing)
+			: await repo.delete(manifest.id, { version: manifest.version, source: SOURCE });
+		if (reverted) {
+			const previous = existing
+				? (await loadBundleFromR2(storage!, manifest.id, existing.version, SOURCE))?.manifest
+				: undefined;
+			if (previous) await syncDeclaredStorageIndexes(db, [previous]);
+			else if (!existing) await removeAllPluginIndexes(db, manifest.id);
+			await removeUnreferencedUpload();
+		}
+		return failure("INDEX_SYNC_FAILED", "The plugin's storage indexes could not be built", {
+			errors: synced.errors.map(({ collection, index, error }) => ({ collection, index, error })),
+			reverted,
+		});
+	}
 	return {
 		success: true,
 		data: {
@@ -299,35 +327,53 @@ async function uninstallHostPlugin(
 		});
 	}
 
-	await opts.beforeDelete?.();
-	let dataDeleted = false;
-	if (opts.deleteData) {
-		await db.deleteFrom("_plugin_storage").where("plugin_id", "=", pluginId).execute();
-		await new OptionsRepository(db).deleteByPrefix(`plugin:${pluginId}:`);
-		dataDeleted = true;
-	}
-	try {
-		await removeAllPluginIndexes(db, pluginId);
-	} catch {
-		// Nothing to drop
-	}
-	const deleted = await repo.delete(pluginId, { version: opts.expectedVersion, source: SOURCE });
-	if (!deleted) {
-		return failure("VERSION_CONFLICT", "The plugin changed while it was being uninstalled", {
+	const conflict = async () =>
+		failure("VERSION_CONFLICT", "The plugin changed while it was being uninstalled", {
 			installedVersion: (await repo.get(pluginId))?.version ?? null,
 		});
-	}
+	// Deactivating the expected version claims the uninstall: nothing is destroyed until
+	// the claimed row is deleted, so a concurrent upgrade wins without losing data.
+	const claimed = await repo.restoreIfVersion(opts.expectedVersion, {
+		...existing,
+		status: "inactive",
+	});
+	if (!claimed) return conflict();
+	await opts.beforeDelete?.();
+	const deleted = await repo.delete(pluginId, {
+		version: opts.expectedVersion,
+		source: SOURCE,
+		status: "inactive",
+	});
+	if (!deleted) return conflict();
 
+	// Everything below runs only while no plugin row exists again for this ID.
+	const reinstalled = db
+		.selectFrom("_plugin_state")
+		.select("plugin_id")
+		.where("plugin_id", "=", pluginId);
+	let dataDeleted = false;
+	if (opts.deleteData) {
+		await db
+			.deleteFrom("_plugin_storage")
+			.where("plugin_id", "=", pluginId)
+			.where((eb) => eb.not(eb.exists(reinstalled)))
+			.execute();
+		if (!(await repo.get(pluginId))) {
+			await new OptionsRepository(db).deleteByPrefix(`plugin:${pluginId}:`);
+			dataDeleted = true;
+		}
+	}
+	if (!(await repo.get(pluginId))) {
+		try {
+			await removeAllPluginIndexes(db, pluginId);
+		} catch {
+			// Nothing to drop
+		}
+	}
 	// After the state row: a failed cleanup leaves inert bytes, never an active row without them.
 	if (storage) {
-		let cursor: string | undefined;
-		do {
-			const page = await storage.list({ prefix: `${SOURCE}/${pluginId}/`, cursor });
-			for (const item of page.files) {
-				await storage.delete(item.key).catch(() => {});
-			}
-			cursor = page.nextCursor;
-		} while (cursor);
+		const current = (await repo.get(pluginId))?.version;
+		await deleteStoredVersions(storage, pluginId, (version) => version !== current);
 	}
 
 	return {
@@ -338,6 +384,23 @@ async function uninstallHostPlugin(
 			generation: String(repo.getLastWrittenGeneration() ?? (await repo.getGeneration())),
 		},
 	};
+}
+
+async function deleteStoredVersions(
+	storage: Storage,
+	pluginId: string,
+	matches: (version: string) => boolean,
+): Promise<void> {
+	const prefix = `${SOURCE}/${pluginId}/`;
+	let cursor: string | undefined;
+	do {
+		const page = await storage.list({ prefix, cursor });
+		for (const item of page.files) {
+			const version = item.key.slice(prefix.length).split("/")[0];
+			if (version && matches(version)) await storage.delete(item.key).catch(() => {});
+		}
+		cursor = page.nextCursor;
+	} while (cursor);
 }
 
 async function guarded<T>(

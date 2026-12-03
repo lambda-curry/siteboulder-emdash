@@ -1964,6 +1964,15 @@ export class EmDashRuntime {
 		expectedVersion: string | null,
 	): Promise<ApiResult<HostPluginCheckResult>> {
 		if (!this.config.hostPlugins) return hostPluginsDisabled();
+		if (this.runtimeDeps.sandboxBypassed || !sandboxRunner?.isAvailable()) {
+			return {
+				success: false,
+				error: {
+					code: "SANDBOX_NOT_AVAILABLE",
+					message: "A sandbox runner is required for host plugins",
+				},
+			};
+		}
 		return handleHostPluginCheck(
 			this.db,
 			this.storage,
@@ -1981,21 +1990,13 @@ export class EmDashRuntime {
 		expectedVersion: string | null,
 	): Promise<ApiResult<HostPluginInstallResult>> {
 		if (!this.config.hostPlugins) return hostPluginsDisabled();
-		const manifestId =
-			typeof bundle.manifest === "object" && bundle.manifest !== null && "id" in bundle.manifest
-				? bundle.manifest.id
-				: undefined;
-		const previous =
-			typeof manifestId === "string"
-				? await new PluginStateRepository(this.db).get(manifestId)
-				: null;
-		const result = await handleHostPluginInstall(
-			this.db,
-			this.storage,
-			sandboxRunner,
-			bundle,
-			this.hostPluginOptions(expectedVersion),
-		);
+		const observed: { previous: PluginState | null } = { previous: null };
+		const result = await handleHostPluginInstall(this.db, this.storage, sandboxRunner, bundle, {
+			...this.hostPluginOptions(expectedVersion),
+			observePrevious: (state) => {
+				observed.previous = state;
+			},
+		});
 		if (!result.success || !result.data.changed) return result;
 		const { pluginId, version } = result.data;
 		const syncRuntime = async () => {
@@ -2003,17 +2004,31 @@ export class EmDashRuntime {
 			await this.refreshPluginState(pluginId);
 		};
 		try {
-			if (previous?.source === "host") {
+			const update = observed.previous;
+			if (update?.source === "host") {
 				await finalizePluginUpdate({
 					pluginId,
 					syncRuntime,
 					runLifecycle: () =>
-						previous.status === "active"
+						update.status === "active"
 							? this.runPluginActivateLifecycle(pluginId)
 							: Promise.resolve(),
-					rollback: () => rollbackPluginUpdate(this.db, this.storage, previous, version, "host"),
+					rollback: async () => {
+						const restored = await rollbackPluginUpdate(
+							this.db,
+							this.storage,
+							update,
+							version,
+							"host",
+						);
+						if (restored.success && this.storage) {
+							const before = await loadBundleFromR2(this.storage, pluginId, update.version, "host");
+							if (before) await syncDeclaredStorageIndexes(this.db, [before.manifest]);
+						}
+						return restored;
+					},
 					runRollbackLifecycle: () =>
-						previous.status === "active"
+						update.status === "active"
 							? this.runPluginActivateLifecycle(pluginId)
 							: Promise.resolve(),
 				});
@@ -7149,6 +7164,7 @@ export class EmDashRuntime {
 	}
 
 	async getPluginMcpTools(pluginId?: string) {
+		await this.refreshInstalledPlugins();
 		const tools: Array<{
 			pluginId: string;
 			name: string;
@@ -7234,7 +7250,6 @@ export class EmDashRuntime {
 	}
 
 	async getEnabledPluginMcpTools() {
-		await this.refreshInstalledPlugins();
 		const [tools, states] = await Promise.all([
 			this.getPluginMcpTools(),
 			new PluginStateRepository(this.db).getAll(),
