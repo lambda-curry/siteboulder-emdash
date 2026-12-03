@@ -6,7 +6,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { NodeSqliteCompatDatabase as Database } from "#node-sqlite";
 
-import { handleHostPluginUninstall } from "../../../src/api/handlers/host-plugins.js";
+import {
+	handleHostPluginInstall,
+	handleHostPluginUninstall,
+} from "../../../src/api/handlers/host-plugins.js";
 import { handleMarketplaceUninstall } from "../../../src/api/handlers/marketplace.js";
 import { handleRegistryUninstall } from "../../../src/api/handlers/registry.js";
 import { PluginStorageRepository } from "../../../src/database/repositories/plugin-storage.js";
@@ -671,6 +674,93 @@ describe.each(["registry", "marketplace", "host"] as const)(
 				now.mockRestore();
 			}
 		});
+
+		it.skipIf(source !== "host")(
+			"restores the previous version's indexes when a new version fails to load",
+			async () => {
+				const storage = new MemoryStorage();
+				const deps = createDeps(storage, source);
+				runtime = await EmDashRuntime.create(deps);
+				const indexes = async () =>
+					(
+						await runtime!.db
+							.selectFrom("_plugin_indexes")
+							.select("index_name")
+							.where("plugin_id", "=", pluginId)
+							.orderBy("index_name")
+							.execute()
+					).map(({ index_name }) => index_name);
+				await runtime.installHostPlugin(
+					{ manifest: manifest("1.0.0"), backendCode: "export default 1;" },
+					null,
+				);
+				const v1Indexes = await indexes();
+				const load = deps.runnerLoad.getMockImplementation()!;
+				deps.runnerLoad.mockImplementation(async (m: { id: string; version: string }) => {
+					if (m.version === "2.0.0") throw new Error("bundle rejected by the sandbox");
+					return load(m);
+				});
+
+				await expect(
+					runtime.installHostPlugin(
+						{ manifest: manifest("2.0.0", true), backendCode: "export default 2;" },
+						"1.0.0",
+					),
+				).resolves.toMatchObject({ success: false, error: { code: "PLUGIN_LOAD_FAILED" } });
+				expect(await indexes()).toEqual(v1Indexes);
+			},
+		);
+
+		it.skipIf(source !== "host")(
+			"lists a host plugin's MCP tools on a warm runtime after another worker installs it",
+			async () => {
+				const storage = new MemoryStorage();
+				runtime = await EmDashRuntime.create(createDeps(storage, source));
+				expect(await runtime.getPluginMcpTools(pluginId)).toEqual([]);
+				const withTool = {
+					...manifest("1.0.0", false, pluginId, [], false),
+					routes: [{ name: "submit", permission: "content:edit_any" }],
+					mcp: {
+						tools: [
+							{
+								name: "list",
+								description: "List records",
+								route: "submit",
+								permission: "content:edit_any",
+								destructive: false,
+								inputSchema: { type: "object" },
+							},
+						],
+					},
+				};
+				await expect(
+					handleHostPluginInstall(
+						runtime.db,
+						storage,
+						{ isAvailable: () => true } as never,
+						{ manifest: withTool, backendCode: "export default 1;" },
+						{ expectedVersion: null },
+					),
+				).resolves.toMatchObject({ success: true });
+
+				expect((await runtime.getPluginMcpTools(pluginId)).map(({ name }) => name)).toEqual([
+					"list",
+				]);
+			},
+		);
+
+		it.skipIf(source !== "host")(
+			"refuses to check a host plugin when no sandbox can run it",
+			async () => {
+				const deps = createDeps(new MemoryStorage(), source);
+				deps.runnerIsAvailable.mockReturnValue(false);
+				runtime = await EmDashRuntime.create(deps);
+
+				await expect(
+					runtime.checkHostPlugin({ manifest: manifest("1.0.0"), backendCode: "x" }, null),
+				).resolves.toMatchObject({ success: false, error: { code: "SANDBOX_NOT_AVAILABLE" } });
+			},
+		);
 
 		it.skipIf(source !== "host")(
 			"installs through the runtime and rolls back a version that fails to load",
