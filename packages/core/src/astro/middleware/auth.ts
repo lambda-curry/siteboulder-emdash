@@ -510,7 +510,7 @@ async function handlePluginRouteAuth(
 		authMode.type === "external" &&
 		!import.meta.env.DEV &&
 		isSubjectIdentityMode(authMode.config) &&
-		isPublicPluginApiRoute(url.pathname, emdash)
+		isPublicPluginApiRoute(pathname, emdash)
 	) {
 		return next();
 	}
@@ -795,8 +795,10 @@ async function handleExternalAuth(
 			}
 			// User exists - check if we need to sync anything
 			const updates: Record<string, unknown> = {};
-			if (subjectIdentity && user.email !== authResult.email) {
-				const collision = await adapter.getUserByEmail(authResult.email);
+			// Stored emails are lowercase (insert and lookup both normalize).
+			const providerEmail = authResult.email.toLowerCase();
+			if (subjectIdentity && user.email !== providerEmail) {
+				const collision = await adapter.getUserByEmail(providerEmail);
 				if (collision && collision.id !== user.id) {
 					return new Response("External email belongs to another account", {
 						status: 403,
@@ -804,7 +806,7 @@ async function handleExternalAuth(
 					});
 				}
 				// Email is only a mutable attribute; provider subject remains identity.
-				updates.email = authResult.email;
+				updates.email = providerEmail;
 			}
 			let newName: string | undefined;
 			let newRole: RoleLevel | undefined;

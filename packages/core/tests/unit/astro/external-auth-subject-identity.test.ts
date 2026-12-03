@@ -138,6 +138,19 @@ describe("subject-based external authentication for platform-managed sites", () 
 		});
 	});
 
+	it("keeps a linked subject findable when the provider reports a mixed-case email", async () => {
+		expect((await request(db, identity())).response.status).toBe(200);
+		const changed = await request(db, identity({ email: "Renamed@Example.TEST" }));
+		expect(changed.response.status).toBe(200);
+		const passkeyUser = await request(
+			db,
+			identity({ subject: "other", email: "renamed@example.test" }),
+		);
+		expect(passkeyUser.response.status).toBe(403);
+		const rows = await userRows(db);
+		expect(rows.map((row) => row.email)).toEqual(["renamed@example.test"]);
+	});
+
 	it("tracks the subject across email changes and always synchronizes role downgrades", async () => {
 		const first = await request(db, identity({ role: 50 }));
 		expect(first.response.status).toBe(200);
