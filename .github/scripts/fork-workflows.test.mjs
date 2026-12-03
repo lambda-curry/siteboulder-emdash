@@ -85,6 +85,9 @@ describe("commands", () => {
 		});
 		assert.equal(lines[0], "gh workflow disable approval.yml -R o/r");
 		assert.ok(lines[1].startsWith("for wf in approval.yml; do"));
+		// zsh reserves `status` (read-only), so a loop over it silently cancels nothing there.
+		assert.ok(lines[1].includes("for st in queued in_progress; do"));
+		assert.ok(!/\bstatus\b/.test(lines[1].replace("--status", "")));
 		assert.equal(lines[2], "gh workflow enable ci.yml -R o/r");
 	});
 });

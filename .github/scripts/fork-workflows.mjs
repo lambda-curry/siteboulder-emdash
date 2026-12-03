@@ -77,8 +77,8 @@ export function commands(repo, { disable, enable }) {
 	const lines = disable.map((path) => `gh workflow disable ${workflowRef(path)} -R ${repo}`);
 	if (disable.length > 0) {
 		lines.push(
-			`for wf in ${disable.map(workflowRef).join(" ")}; do for status in queued in_progress; do ` +
-				`gh run list -R ${repo} --workflow "$wf" --status "$status" --json databaseId --jq '.[].databaseId' | xargs -r -n1 gh run cancel -R ${repo}; ` +
+			`for wf in ${disable.map(workflowRef).join(" ")}; do for st in queued in_progress; do ` +
+				`gh run list -R ${repo} --workflow "$wf" --status "$st" --json databaseId --jq '.[].databaseId' | xargs -r -n1 gh run cancel -R ${repo}; ` +
 				"done; done",
 		);
 	}
