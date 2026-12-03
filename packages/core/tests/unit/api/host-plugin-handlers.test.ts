@@ -269,7 +269,7 @@ describe("host plugin handlers", () => {
 		});
 
 		expect(result).toMatchObject({ success: false, error: { code: "VERSION_CONFLICT" } });
-		expect((await states.get("inquiries"))?.version).toBe("2.0.0");
+		expect(await states.get("inquiries")).toMatchObject({ version: "2.0.0", status: "active" });
 		expect(await records.get("a")).toEqual({ name: "Ada" });
 		expect(
 			await db
@@ -279,6 +279,24 @@ describe("host plugin handlers", () => {
 				.execute(),
 		).not.toEqual([]);
 		expect(storage.files.has("host/inquiries/2.0.0/backend.js")).toBe(true);
+	});
+
+	it("leaves the plugin active and unchanged when its uninstall lifecycle fails", async () => {
+		await install(bundle("1.0.0"), null);
+		const generation = await states.getGeneration();
+
+		const result = await handleHostPluginUninstall(db, storage, "inquiries", {
+			expectedVersion: "1.0.0",
+			deleteData: true,
+			beforeDelete: async () => {
+				throw new Error("uninstall hook failed");
+			},
+		});
+
+		expect(result).toMatchObject({ success: false, error: { code: "UNINSTALL_FAILED" } });
+		expect(await states.get("inquiries")).toMatchObject({ version: "1.0.0", status: "active" });
+		expect(await states.getGeneration()).toBe(generation);
+		expect(storage.files.has("host/inquiries/1.0.0/backend.js")).toBe(true);
 	});
 
 	it("removes the bundle it stored when it loses the install race, so the version stays installable", async () => {

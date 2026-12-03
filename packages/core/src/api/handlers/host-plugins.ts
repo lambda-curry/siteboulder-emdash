@@ -331,18 +331,13 @@ async function uninstallHostPlugin(
 		failure("VERSION_CONFLICT", "The plugin changed while it was being uninstalled", {
 			installedVersion: (await repo.get(pluginId))?.version ?? null,
 		});
-	// Deactivating the expected version claims the uninstall: nothing is destroyed until
-	// the claimed row is deleted, so a concurrent upgrade wins without losing data.
-	const claimed = await repo.restoreIfVersion(opts.expectedVersion, {
-		...existing,
-		status: "inactive",
-	});
-	if (!claimed) return conflict();
+	// Lifecycle hooks run while the expected version is still installed and active. Nothing
+	// is destroyed until the conditional delete below succeeds, so a concurrent upgrade that
+	// lands during the hooks keeps its row, data, indexes and bundles; only the hooks ran.
 	await opts.beforeDelete?.();
 	const deleted = await repo.delete(pluginId, {
 		version: opts.expectedVersion,
 		source: SOURCE,
-		status: "inactive",
 	});
 	if (!deleted) return conflict();
 
