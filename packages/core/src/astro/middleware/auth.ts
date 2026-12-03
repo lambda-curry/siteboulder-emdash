@@ -845,7 +845,7 @@ async function handleExternalAuth(
 
 				user = {
 					...user,
-					...(updates.email ? { email: authResult.email } : {}),
+					...(updates.email ? { email: providerEmail } : {}),
 					...(newName ? { name: newName } : {}),
 					...(newRole !== undefined ? { role: newRole } : {}),
 				};

@@ -166,6 +166,27 @@ describe("subject-based external authentication for platform-managed sites", () 
 		);
 	});
 
+	it("does not let a preview-signature header carry a revoked editor's session to drafts", async () => {
+		const signedIn = await request(db, identity());
+		expect(signedIn.response.status).toBe(200);
+		const [{ id }] = await userRows(db);
+		const url = new URL("/_emdash/api/snapshot?drafts=true", "https://site-one.example.test");
+		authenticate.mockRejectedValue(new Error("membership revoked"));
+		await vi.mocked(resolveSessionUser).withImplementation(
+			async () => ({ id }),
+			async () => {
+				const context = {
+					url,
+					request: new Request(url, { headers: { "X-Preview-Signature": "forged" } }),
+					locals: { emdash: signedIn.locals.emdash },
+					session: signedIn.session,
+				} as Parameters<typeof onRequest>[0];
+				const response = await onRequest(context, () => getSnapshot(context));
+				expect(response.status).toBe(401);
+			},
+		);
+	});
+
 	it("keeps a linked subject findable when the provider reports a mixed-case email", async () => {
 		expect((await request(db, identity())).response.status).toBe(200);
 		const changed = await request(db, identity({ email: "Renamed@Example.TEST" }));
