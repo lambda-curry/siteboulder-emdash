@@ -49,6 +49,7 @@ const configShape = {
 	mcp: z.boolean(),
 	coEditing: z.boolean(),
 	marketplace: z.string(),
+	hostPlugins: z.boolean(),
 	registry: z.unknown(),
 	updateCheck: z.union(
 		[z.boolean(), z.object({ minimumReleaseAge: z.union([z.string(), z.number()]).optional() })],

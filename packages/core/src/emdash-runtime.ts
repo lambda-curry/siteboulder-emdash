@@ -246,7 +246,21 @@ import {
 	handleContentCompare,
 	handleContentTranslations,
 } from "./api/handlers/content.js";
-import { loadBundleFromR2 } from "./api/handlers/marketplace.js";
+import {
+	handleHostPluginCheck,
+	handleHostPluginInstall,
+	handleHostPluginUninstall,
+	type HostPluginBundle,
+	type HostPluginCheckResult,
+	type HostPluginInstallResult,
+	type HostPluginOptions,
+	type HostPluginUninstallResult,
+} from "./api/handlers/host-plugins.js";
+import {
+	loadBundleFromR2,
+	rollbackPluginUpdate,
+	type PluginBundleSource,
+} from "./api/handlers/marketplace.js";
 import {
 	handleMediaList,
 	handleMediaGet,
@@ -261,6 +275,7 @@ import {
 	handleRevisionGet,
 	handleRevisionRestore,
 } from "./api/handlers/revision.js";
+import type { ApiResult } from "./api/types.js";
 import {
 	runSystemCleanup,
 	shouldRunSystemCleanup as shouldRunSystemCleanupNow,
@@ -300,6 +315,7 @@ import {
 	resolveExclusiveHooks as resolveExclusiveHooksShared,
 	type HookPipeline,
 } from "./plugins/hooks.js";
+import { finalizePluginInstall, finalizePluginUpdate } from "./plugins/install-finalization.js";
 import { disableRuntimePlugin, enableRuntimePlugin } from "./plugins/lifecycle.js";
 import { HOOK_NAMES, normalizeManifestRoute } from "./plugins/manifest-schema.js";
 import { updatePluginMediaMetadata } from "./plugins/media.js";
@@ -316,7 +332,7 @@ import {
 import { isContentSaveRejection } from "./plugins/save-rejection.js";
 import type { CronScheduler } from "./plugins/scheduler/types.js";
 import { PluginStateRepository } from "./plugins/state.js";
-import type { PluginState, PluginStateSnapshot } from "./plugins/state.js";
+import type { PluginSource, PluginState, PluginStateSnapshot } from "./plugins/state.js";
 import {
 	generateIndexName,
 	getStorageIndexDefinitions,
@@ -838,13 +854,22 @@ const storageCache = new Map<string, Storage>();
 const sandboxedPluginCache = new Map<string, SandboxedPluginInstance>();
 const sandboxedManifestCache = new Map<string, PluginManifest>();
 /**
- * Per-tier sets of `${pluginId}:${version}` keys present in
- * `sandboxedPluginCache`. Used during sync to know which entries belong
- * to which install source so we can invalidate only what belongs to the
- * tier currently being synced.
+ * Install source of each runtime-installed `${pluginId}:${version}` key
+ * present in `sandboxedPluginCache`, so sync invalidates only entries that
+ * belong to an install tier rather than build-time sandboxed plugins.
  */
-const marketplacePluginKeys = new Set<string>();
-const registryPluginKeys = new Set<string>();
+const installedPluginKeys = new Map<string, PluginBundleSource>();
+
+function hostPluginsDisabled() {
+	return {
+		success: false as const,
+		error: { code: "HOST_PLUGINS_DISABLED", message: "Host plugins are not enabled" },
+	};
+}
+
+function runtimeBundleSource(source: PluginSource): PluginBundleSource {
+	return source === "registry" || source === "host" ? source : "marketplace";
+}
 const INSTALLED_PLUGIN_REFRESH_RETRY_MS = 5_000;
 /**
  * Manifest metadata for runtime-installed sandboxed plugins (marketplace
@@ -1458,8 +1483,7 @@ export class EmDashRuntime {
 		sandboxedManifestCache.clear();
 		sandboxedRouteMetaCache.clear();
 		marketplaceManifestCache.clear();
-		marketplacePluginKeys.clear();
-		registryPluginKeys.clear();
+		installedPluginKeys.clear();
 	}
 
 	/**
@@ -1561,7 +1585,7 @@ export class EmDashRuntime {
 				if (isCurrentClaim()) {
 					this.setSandboxedPluginActive(pluginId, false);
 					this.enabledPlugins.delete(pluginId);
-					for (const key of [...registryPluginKeys, ...marketplacePluginKeys]) {
+					for (const key of installedPluginKeys.keys()) {
 						if (key.slice(0, key.lastIndexOf(":")) === pluginId) {
 							await this.discardRuntimePlugin(key, isCurrentClaim);
 						}
@@ -1695,7 +1719,7 @@ export class EmDashRuntime {
 					if (current()) {
 						this.setSandboxedPluginActive(pluginId, active);
 						if (!active) {
-							for (const key of [...registryPluginKeys, ...marketplacePluginKeys]) {
+							for (const key of installedPluginKeys.keys()) {
 								if (key.slice(0, key.lastIndexOf(":")) === pluginId)
 									await this.discardRuntimePlugin(key, current);
 							}
@@ -1899,6 +1923,143 @@ export class EmDashRuntime {
 		await this.syncPluginState();
 	}
 
+	/** Reconcile locally committed host plugin mutations through the shared state lock. */
+	async syncHostPlugins(): Promise<void> {
+		if (!this.config.hostPlugins) return;
+		await this.syncPluginState();
+	}
+
+	/**
+	 * Apply runtime-installed plugin changes committed by other isolates.
+	 * Admin and MCP surfaces call this; public pages do not.
+	 */
+	async refreshInstalledPlugins(): Promise<void> {
+		if (this.runtimeDeps.sandboxBypassed || !this.storage) return;
+		if (
+			!this.config.marketplace &&
+			!getRegistryConfigInput(this.config.registry) &&
+			!this.config.hostPlugins
+		)
+			return;
+		try {
+			await this.refreshPluginState();
+		} catch (error) {
+			console.error("EmDash: Failed to refresh installed plugins:", error);
+		}
+	}
+
+	private hostPluginOptions(expectedVersion: string | null): HostPluginOptions {
+		return {
+			expectedVersion,
+			reservedPluginIds: new Set([
+				...this.configuredPlugins.map((plugin) => plugin.id),
+				...this.sandboxedPluginEntries.map((entry) => entry.id),
+			]),
+		};
+	}
+
+	/** Validate a host plugin bundle against this site without writing anything. */
+	async checkHostPlugin(
+		bundle: HostPluginBundle,
+		expectedVersion: string | null,
+	): Promise<ApiResult<HostPluginCheckResult>> {
+		if (!this.config.hostPlugins) return hostPluginsDisabled();
+		return handleHostPluginCheck(
+			this.db,
+			this.storage,
+			bundle,
+			this.hostPluginOptions(expectedVersion),
+		);
+	}
+
+	/**
+	 * Install, upgrade or downgrade a host plugin, then load it in this isolate.
+	 * A bundle that fails to load or activate is rolled back to the previous state.
+	 */
+	async installHostPlugin(
+		bundle: HostPluginBundle,
+		expectedVersion: string | null,
+	): Promise<ApiResult<HostPluginInstallResult>> {
+		if (!this.config.hostPlugins) return hostPluginsDisabled();
+		const manifestId =
+			typeof bundle.manifest === "object" && bundle.manifest !== null && "id" in bundle.manifest
+				? bundle.manifest.id
+				: undefined;
+		const previous =
+			typeof manifestId === "string"
+				? await new PluginStateRepository(this.db).get(manifestId)
+				: null;
+		const result = await handleHostPluginInstall(
+			this.db,
+			this.storage,
+			sandboxRunner,
+			bundle,
+			this.hostPluginOptions(expectedVersion),
+		);
+		if (!result.success || !result.data.changed) return result;
+		const { pluginId, version } = result.data;
+		const syncRuntime = async () => {
+			await this.syncHostPlugins();
+			await this.refreshPluginState(pluginId);
+		};
+		try {
+			if (previous?.source === "host") {
+				await finalizePluginUpdate({
+					pluginId,
+					syncRuntime,
+					runLifecycle: () =>
+						previous.status === "active"
+							? this.runPluginActivateLifecycle(pluginId)
+							: Promise.resolve(),
+					rollback: () => rollbackPluginUpdate(this.db, this.storage, previous, version, "host"),
+					runRollbackLifecycle: () =>
+						previous.status === "active"
+							? this.runPluginActivateLifecycle(pluginId)
+							: Promise.resolve(),
+				});
+			} else {
+				await finalizePluginInstall({
+					pluginId,
+					syncRuntime,
+					runLifecycle: () => this.runPluginInstallLifecycle(pluginId),
+					rollback: () =>
+						handleHostPluginUninstall(this.db, this.storage, pluginId, {
+							expectedVersion: version,
+						}),
+				});
+			}
+		} catch (error) {
+			console.error(`EmDash: Host plugin ${pluginId}@${version} failed to load:`, error);
+			return {
+				success: false,
+				error: {
+					code: "PLUGIN_LOAD_FAILED",
+					message: `Plugin ${pluginId}@${version} failed to load and was rolled back`,
+					details: {
+						cause: (error instanceof Error ? error.message : String(error)).slice(0, 500),
+					},
+				},
+			};
+		}
+		return result;
+	}
+
+	/** Uninstall a host plugin after running its uninstall lifecycle. */
+	async uninstallHostPlugin(
+		pluginId: string,
+		opts: { expectedVersion: string; deleteData?: boolean },
+	): Promise<ApiResult<HostPluginUninstallResult>> {
+		if (!this.config.hostPlugins) return hostPluginsDisabled();
+		const deleteData = opts.deleteData ?? false;
+		const result = await handleHostPluginUninstall(this.db, this.storage, pluginId, {
+			expectedVersion: opts.expectedVersion,
+			deleteData,
+			beforeDelete: () => this.runPluginUninstallLifecycle(pluginId, deleteData),
+		});
+		if (result.success) await this.syncHostPlugins();
+		return result;
+	}
+
 	private withPluginStateLock<T>(run: (isCurrentClaim: () => boolean) => Promise<T>): Promise<T> {
 		return initWithLock(this.pluginStateLock, () => null, run, {
 			anchor: (promise) => after(() => promise),
@@ -1934,7 +2095,12 @@ export class EmDashRuntime {
 	mayNeedInstalledPluginRefresh(pluginId: string): boolean {
 		if (this.runtimeDeps.sandboxBypassed || !this.storage || !this.installedPluginSandboxAvailable)
 			return false;
-		if (!this.config.marketplace && !getRegistryConfigInput(this.config.registry)) return false;
+		if (
+			!this.config.marketplace &&
+			!getRegistryConfigInput(this.config.registry) &&
+			!this.config.hostPlugins
+		)
+			return false;
 		return !(
 			this.sandboxedPluginEntries.some((entry) => entry.id === pluginId) ||
 			(this.configuredPlugins.some((plugin) => plugin.id === pluginId) &&
@@ -2014,7 +2180,8 @@ export class EmDashRuntime {
 	private isRuntimePluginState(state: PluginState): boolean {
 		return (
 			(state.source === "marketplace" && !!this.config.marketplace) ||
-			(state.source === "registry" && !!getRegistryConfigInput(this.config.registry))
+			(state.source === "registry" && !!getRegistryConfigInput(this.config.registry)) ||
+			(state.source === "host" && !!this.config.hostPlugins)
 		);
 	}
 
@@ -2093,10 +2260,10 @@ export class EmDashRuntime {
 		states: ReadonlyMap<string, PluginState>,
 		isCurrentClaim: () => boolean,
 	): Promise<void> {
-		for (const key of [...registryPluginKeys, ...marketplacePluginKeys]) {
+		for (const key of installedPluginKeys.keys()) {
 			const pluginId = key.slice(0, key.lastIndexOf(":"));
 			const desired = states.get(pluginId);
-			const source = registryPluginKeys.has(key) ? "registry" : "marketplace";
+			const source = installedPluginKeys.get(key);
 			if (
 				desired?.status === "active" &&
 				this.isRuntimePluginState(desired) &&
@@ -2120,8 +2287,7 @@ export class EmDashRuntime {
 		sandboxedPluginCache.delete(key);
 		sandboxedManifestCache.delete(key);
 		this.sandboxedPlugins.delete(key);
-		registryPluginKeys.delete(key);
-		marketplacePluginKeys.delete(key);
+		installedPluginKeys.delete(key);
 		sandboxedRouteMetaCache.delete(pluginId);
 		marketplaceManifestCache.delete(pluginId);
 		this.removePluginFromLists(pluginId);
@@ -2153,12 +2319,8 @@ export class EmDashRuntime {
 			const failed = this.pluginRefreshFailures.get(pluginId);
 			if (failed?.stateKey === stateKey && Date.now() < failed.retryAt) continue;
 			try {
-				const bundle = await loadBundleFromR2(
-					this.storage,
-					pluginId,
-					version,
-					state.source === "registry" ? "registry" : "marketplace",
-				);
+				const source = runtimeBundleSource(state.source);
+				const bundle = await loadBundleFromR2(this.storage, pluginId, version, source);
 				if (!isCurrentClaim()) throw new Error("Plugin synchronization was superseded");
 				if (!bundle) throw new Error(`Plugin bundle unavailable: ${pluginId}@${version}`);
 				const loaded = await sandboxRunner.load(bundle.manifest, bundle.backendCode);
@@ -2166,7 +2328,7 @@ export class EmDashRuntime {
 					if (sandboxedPluginCache.get(key) !== loaded) await loaded.terminate();
 					throw new Error("Plugin synchronization was superseded");
 				}
-				for (const previous of [...registryPluginKeys, ...marketplacePluginKeys]) {
+				for (const previous of installedPluginKeys.keys()) {
 					if (previous !== key && previous.slice(0, previous.lastIndexOf(":")) === pluginId) {
 						await this.discardRuntimePlugin(previous, isCurrentClaim);
 					}
@@ -2176,7 +2338,7 @@ export class EmDashRuntime {
 				sandboxedManifestCache.set(key, bundle.manifest);
 				this.sandboxedPlugins.set(key, loaded);
 				this.allPipelinePlugins.push(createSandboxedPluginProxy(bundle.manifest, loaded));
-				(state.source === "registry" ? registryPluginKeys : marketplacePluginKeys).add(key);
+				installedPluginKeys.set(key, source);
 				this.pluginRefreshFailures.delete(pluginId);
 				this.pluginPipelineDirty = true;
 				marketplaceManifestCache.set(pluginId, {
@@ -2519,7 +2681,10 @@ export class EmDashRuntime {
 						reads.pluginStatesRead = true;
 						reads.pluginStateSnapshot = snapshot;
 						reads.installedPluginStates = snapshot.states.filter(
-							(state) => state.source === "marketplace" || state.source === "registry",
+							(state) =>
+								state.source === "marketplace" ||
+								state.source === "registry" ||
+								state.source === "host",
 						);
 					} catch (error) {
 						captureMissingManualSchema(error);
@@ -2898,6 +3063,22 @@ export class EmDashRuntime {
 				phase("rt.market", "Marketplace plugins", () =>
 					EmDashRuntime.loadInstalledSandboxedPlugins(
 						"marketplace",
+						db,
+						storage,
+						deps,
+						sandboxedPluginPool,
+						installedPluginStates,
+						siteInfo,
+					),
+				),
+			);
+		}
+
+		if (deps.config.hostPlugins && storage && !deps.sandboxBypassed) {
+			installedTierPhases.push(
+				phase("rt.host", "Host plugins", () =>
+					EmDashRuntime.loadInstalledSandboxedPlugins(
+						"host",
 						db,
 						storage,
 						deps,
@@ -3668,7 +3849,7 @@ export class EmDashRuntime {
 	 * `_plugin_state` rows read in the cold-start batch.
 	 */
 	private static async loadInstalledSandboxedPlugins(
-		source: "marketplace" | "registry",
+		source: PluginBundleSource,
 		db: Kysely<Database>,
 		storage: Storage,
 		deps: RuntimeDependencies,
@@ -3714,8 +3895,6 @@ export class EmDashRuntime {
 			return false;
 		}
 
-		const keySet = source === "marketplace" ? marketplacePluginKeys : registryPluginKeys;
-
 		for (const plugin of states.filter((state) => state.source === source)) {
 			if (plugin.status !== "active") continue;
 
@@ -3738,7 +3917,7 @@ export class EmDashRuntime {
 				const loaded = await sandboxRunner.load(bundle.manifest, bundle.backendCode);
 				cache.set(pluginKey, loaded);
 				sandboxedManifestCache.set(pluginKey, bundle.manifest);
-				keySet.add(pluginKey);
+				installedPluginKeys.set(pluginKey, source);
 
 				// Cache manifest admin config for getManifest()
 				marketplaceManifestCache.set(plugin.pluginId, {
@@ -3955,7 +4134,10 @@ export class EmDashRuntime {
 	 * callers (the manifest endpoint and an admin SSR template, say).
 	 */
 	getManifest(): Promise<EmDashManifest> {
-		return requestCached("emdash:manifest", () => this._buildManifest());
+		return requestCached("emdash:manifest", async () => {
+			await this.refreshInstalledPlugins();
+			return this._buildManifest();
+		});
 	}
 
 	/**
@@ -7052,6 +7234,7 @@ export class EmDashRuntime {
 	}
 
 	async getEnabledPluginMcpTools() {
+		await this.refreshInstalledPlugins();
 		const [tools, states] = await Promise.all([
 			this.getPluginMcpTools(),
 			new PluginStateRepository(this.db).getAll(),

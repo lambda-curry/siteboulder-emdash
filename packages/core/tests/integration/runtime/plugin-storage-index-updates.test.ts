@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { NodeSqliteCompatDatabase as Database } from "#node-sqlite";
 
+import { handleHostPluginUninstall } from "../../../src/api/handlers/host-plugins.js";
 import { handleMarketplaceUninstall } from "../../../src/api/handlers/marketplace.js";
 import { handleRegistryUninstall } from "../../../src/api/handlers/registry.js";
 import { PluginStorageRepository } from "../../../src/database/repositories/plugin-storage.js";
@@ -101,6 +102,7 @@ class MemoryStorage implements Storage {
 	}
 }
 
+type Source = "registry" | "marketplace" | "host";
 const pluginId = "updated-plugin";
 let invokeRoute: SandboxedPluginInstance["invokeRoute"] = async () => undefined;
 function manifest(
@@ -125,7 +127,7 @@ function manifest(
 }
 function createDeps(
 	storage: MemoryStorage,
-	source: "registry" | "marketplace",
+	source: Source,
 ): RuntimeDependencies & {
 	runnerLoad: ReturnType<typeof vi.fn>;
 	runnerIsAvailable: ReturnType<typeof vi.fn>;
@@ -152,7 +154,9 @@ function createDeps(
 			storage: { entrypoint: `memory-${randomUUID()}`, config: {} },
 			...(source === "marketplace"
 				? { marketplace: "https://marketplace.example.com" }
-				: { registry: "https://registry.example.com" }),
+				: source === "host"
+					? { hostPlugins: true }
+					: { registry: "https://registry.example.com" }),
 		},
 		plugins: [],
 		createDialect: () => new SqliteDialect({ database: new Database(":memory:") }),
@@ -167,7 +171,7 @@ function createDeps(
 }
 async function putBundle(
 	storage: MemoryStorage,
-	source: "registry" | "marketplace",
+	source: Source,
 	version: string,
 	unique: boolean,
 	id = pluginId,
@@ -180,13 +184,14 @@ async function putBundle(
 	);
 	storage.putText(`${source}/${id}/${version}/backend.js`, "export default {};");
 }
-function stateOptions(source: "registry" | "marketplace", version: string, id = pluginId) {
-	return source === "marketplace"
-		? { source, marketplaceVersion: version }
-		: { source, registryPublisherDid: "did:plc:test", registrySlug: id };
+function stateOptions(source: Source, version: string, id = pluginId) {
+	if (source === "marketplace") return { source, marketplaceVersion: version };
+	if (source === "host") return { source };
+	return { source, registryPublisherDid: "did:plc:test", registrySlug: id };
 }
-async function syncPlugins(runtime: EmDashRuntime, source: "registry" | "marketplace") {
+async function syncPlugins(runtime: EmDashRuntime, source: Source) {
 	if (source === "marketplace") await runtime.syncMarketplacePlugins();
+	else if (source === "host") await runtime.syncHostPlugins();
 	else await runtime.syncRegistryPlugins();
 }
 async function post(runtime: EmDashRuntime) {
@@ -221,7 +226,7 @@ function countingDb(
 	} satisfies KyselyPlugin);
 }
 
-describe.each(["registry", "marketplace"] as const)(
+describe.each(["registry", "marketplace", "host"] as const)(
 	"runtime plugin storage index updates (%s)",
 	(source) => {
 		let runtime: EmDashRuntime | undefined;
@@ -578,16 +583,20 @@ describe.each(["registry", "marketplace"] as const)(
 				);
 				expect(deactivations).toHaveLength(1);
 
+				const beforeDelete = () => runtime!.runPluginUninstallLifecycle(pluginId, deleteData);
 				const uninstall =
 					source === "registry"
-						? handleRegistryUninstall(runtime.db, storage, pluginId, {
-								deleteData,
-								beforeDelete: () => runtime!.runPluginUninstallLifecycle(pluginId, deleteData),
-							})
-						: handleMarketplaceUninstall(runtime.db, storage, pluginId, {
-								deleteData,
-								beforeDelete: () => runtime!.runPluginUninstallLifecycle(pluginId, deleteData),
-							});
+						? handleRegistryUninstall(runtime.db, storage, pluginId, { deleteData, beforeDelete })
+						: source === "host"
+							? handleHostPluginUninstall(runtime.db, storage, pluginId, {
+									expectedVersion: "1.0.0",
+									deleteData,
+									beforeDelete,
+								})
+							: handleMarketplaceUninstall(runtime.db, storage, pluginId, {
+									deleteData,
+									beforeDelete,
+								});
 				await expect(uninstall).resolves.toMatchObject({ success: true });
 				await syncPlugins(runtime, source);
 
@@ -662,6 +671,38 @@ describe.each(["registry", "marketplace"] as const)(
 				now.mockRestore();
 			}
 		});
+
+		it.skipIf(source !== "host")(
+			"installs through the runtime and rolls back a version that fails to load",
+			async () => {
+				const storage = new MemoryStorage();
+				const deps = createDeps(storage, source);
+				runtime = await EmDashRuntime.create(deps);
+				const install = (version: string, expectedVersion: string | null) =>
+					runtime!.installHostPlugin(
+						{ manifest: manifest(version), backendCode: `export default "${version}";` },
+						expectedVersion,
+					);
+
+				await expect(install("1.0.0", null)).resolves.toMatchObject({ success: true });
+				await expect(post(runtime)).resolves.toMatchObject({ data: { version: "1.0.0" } });
+
+				const load = deps.runnerLoad.getMockImplementation()!;
+				deps.runnerLoad.mockImplementation(async (m: { id: string; version: string }) => {
+					if (m.version === "2.0.0") throw new Error("bundle rejected by the sandbox");
+					return load(m);
+				});
+				await expect(install("2.0.0", "1.0.0")).resolves.toMatchObject({
+					success: false,
+					error: {
+						code: "PLUGIN_LOAD_FAILED",
+						details: { cause: "bundle rejected by the sandbox" },
+					},
+				});
+				expect((await new PluginStateRepository(runtime.db).get(pluginId))?.version).toBe("1.0.0");
+				await expect(post(runtime)).resolves.toMatchObject({ data: { version: "1.0.0" } });
+			},
+		);
 
 		it.skipIf(source !== "marketplace")(
 			"recovers an inactive bypassed marketplace plugin for deactivation after sync removes it",

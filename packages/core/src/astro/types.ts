@@ -9,10 +9,16 @@ import type { Element } from "@emdash-cms/blocks";
 import type { Kysely } from "kysely";
 
 import type { ContentWrite } from "../api/content-save.js";
+import type {
+	HostPluginBundle,
+	HostPluginCheckResult,
+	HostPluginInstallResult,
+	HostPluginUninstallResult,
+} from "../api/handlers/host-plugins.js";
 import type { MediaUploadInput } from "../api/handlers/media-upload.js";
 import type { MediaListResponse, MediaResponse } from "../api/handlers/media.js";
 import type { RevisionResponse } from "../api/handlers/revision.js";
-import type { ContentResponse } from "../api/types.js";
+import type { ApiResult, ContentResponse } from "../api/types.js";
 import type { ContentFieldFilters } from "../content-list-query.js";
 import type { ContentSeoInput } from "../database/repositories/types.js";
 import type {
@@ -728,6 +734,21 @@ export interface EmDashHandlers {
 
 	// Sync registry plugin states (after install/update/uninstall)
 	syncRegistryPlugins: () => Promise<void>;
+
+	// Sandboxed plugins installed by the hosting application (`hostPlugins: true`)
+	syncHostPlugins: () => Promise<void>;
+	checkHostPlugin: (
+		bundle: HostPluginBundle,
+		expectedVersion: string | null,
+	) => Promise<ApiResult<HostPluginCheckResult>>;
+	installHostPlugin: (
+		bundle: HostPluginBundle,
+		expectedVersion: string | null,
+	) => Promise<ApiResult<HostPluginInstallResult>>;
+	uninstallHostPlugin: (
+		pluginId: string,
+		opts: { expectedVersion: string; deleteData?: boolean },
+	) => Promise<ApiResult<HostPluginUninstallResult>>;
 	// Run install and activation hooks after the runtime loads a new plugin.
 	runPluginInstallLifecycle: (pluginId: string) => Promise<void>;
 	runPluginActivateLifecycle: (pluginId: string) => Promise<void>;

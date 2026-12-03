@@ -409,6 +409,19 @@ export interface EmDashConfig {
 	marketplace?: string;
 
 	/**
+	 * Load sandboxed plugins that the hosting application installs at runtime.
+	 *
+	 * A platform that hosts EmDash sites can store a plugin bundle and its
+	 * state through `locals.emdash.installHostPlugin()` and remove it with
+	 * `uninstallHostPlugin()`, without rebuilding the site. These plugins run
+	 * in the configured `sandboxRunner` like registry installs, and the admin
+	 * lists them without offering to update or uninstall them.
+	 *
+	 * @default false
+	 */
+	hostPlugins?: boolean;
+
+	/**
 	 * Plugin registry discovery and installation.
 	 *
 	 * An enabled sandbox runner uses the hosted registry by default. Pass a

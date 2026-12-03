@@ -18,6 +18,7 @@ export interface PluginLifecycleRuntime {
 	): Promise<void>;
 	syncMarketplacePlugins(): Promise<void>;
 	syncRegistryPlugins(): Promise<void>;
+	syncHostPlugins(): Promise<void>;
 }
 
 export async function enableRuntimePlugin(runtime: PluginLifecycleRuntime, pluginId: string) {
@@ -33,6 +34,7 @@ export async function enableRuntimePlugin(runtime: PluginLifecycleRuntime, plugi
 	const source = result.data.item.source;
 	if (source === "registry") await runtime.syncRegistryPlugins();
 	else if (source === "marketplace") await runtime.syncMarketplacePlugins();
+	else if (source === "host") await runtime.syncHostPlugins();
 	try {
 		await runtime.setPluginStatus(pluginId, "active", generation);
 	} catch (error) {

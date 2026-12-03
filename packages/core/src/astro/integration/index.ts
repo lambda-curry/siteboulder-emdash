@@ -236,6 +236,7 @@ export function buildSerializableConfig(resolvedConfig: EmDashConfig): Record<st
 		auth: resolvedConfig.auth,
 		authProviders: resolvedConfig.authProviders,
 		marketplace: resolvedConfig.marketplace,
+		hostPlugins: resolvedConfig.hostPlugins,
 		registry: resolvedConfig.registry,
 		siteUrl: resolvedConfig.siteUrl,
 		trustedProxyHeaders: resolvedConfig.trustedProxyHeaders,
