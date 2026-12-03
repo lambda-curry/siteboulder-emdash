@@ -3,6 +3,9 @@ import { describe, it } from "node:test";
 
 import { audit, commands } from "./fork-workflows.mjs";
 
+// zsh reserves `status`, so the printed cancel loop must not use it as a variable.
+const STATUS_WORD = /\bstatus\b/;
+
 const manifest = {
 	workflows: {
 		".github/workflows/ci.yml": { state: "active", reason: "tests" },
@@ -87,7 +90,7 @@ describe("commands", () => {
 		assert.ok(lines[1].startsWith("for wf in approval.yml; do"));
 		// zsh reserves `status` (read-only), so a loop over it silently cancels nothing there.
 		assert.ok(lines[1].includes("for st in queued in_progress; do"));
-		assert.ok(!/\bstatus\b/.test(lines[1].replace("--status", "")));
+		assert.ok(!STATUS_WORD.test(lines[1].replace("--status", "")));
 		assert.equal(lines[2], "gh workflow enable ci.yml -R o/r");
 	});
 });
