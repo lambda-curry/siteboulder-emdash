@@ -223,7 +223,9 @@ describe("host plugin handlers", () => {
 			success: false,
 			error: {
 				code: "INVALID_MANIFEST",
-				details: { issues: [expect.objectContaining({ path: expect.stringMatching(/^capabilities/) })] },
+				details: {
+					issues: [expect.objectContaining({ path: expect.stringMatching(/^capabilities/) })],
+				},
 			},
 		});
 
