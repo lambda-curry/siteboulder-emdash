@@ -676,6 +676,36 @@ describe.each(["registry", "marketplace", "host"] as const)(
 		});
 
 		it.skipIf(source !== "host")(
+			"runs an active plugin's deactivate and uninstall hooks exactly once when it is uninstalled",
+			async () => {
+				const storage = new MemoryStorage();
+				const deps = createDeps(storage, source);
+				runtime = await EmDashRuntime.create(deps);
+				await expect(
+					runtime.installHostPlugin(
+						{
+							manifest: manifest("1.0.0", false, pluginId, [
+								"plugin:deactivate",
+								"plugin:uninstall",
+							]),
+							backendCode: "export default 1;",
+						},
+						null,
+					),
+				).resolves.toMatchObject({ success: true });
+				deps.runnerInvokeHook.mockClear();
+
+				await expect(
+					runtime.uninstallHostPlugin(pluginId, { expectedVersion: "1.0.0" }),
+				).resolves.toMatchObject({ success: true });
+				expect(deps.runnerInvokeHook.mock.calls.map(([hook]) => hook)).toEqual([
+					"plugin:deactivate",
+					"plugin:uninstall",
+				]);
+			},
+		);
+
+		it.skipIf(source !== "host")(
 			"restores the previous version's indexes when a new version fails to load",
 			async () => {
 				const storage = new MemoryStorage();

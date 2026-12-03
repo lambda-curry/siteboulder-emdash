@@ -860,6 +860,16 @@ const sandboxedManifestCache = new Map<string, PluginManifest>();
  */
 const installedPluginKeys = new Map<string, PluginBundleSource>();
 
+function sandboxNotAvailable() {
+	return {
+		success: false as const,
+		error: {
+			code: "SANDBOX_NOT_AVAILABLE",
+			message: "A sandbox runner is required for host plugins",
+		},
+	};
+}
+
 function hostPluginsDisabled() {
 	return {
 		success: false as const,
@@ -1964,15 +1974,8 @@ export class EmDashRuntime {
 		expectedVersion: string | null,
 	): Promise<ApiResult<HostPluginCheckResult>> {
 		if (!this.config.hostPlugins) return hostPluginsDisabled();
-		if (this.runtimeDeps.sandboxBypassed || !sandboxRunner?.isAvailable()) {
-			return {
-				success: false,
-				error: {
-					code: "SANDBOX_NOT_AVAILABLE",
-					message: "A sandbox runner is required for host plugins",
-				},
-			};
-		}
+		if (this.runtimeDeps.sandboxBypassed || !sandboxRunner?.isAvailable())
+			return sandboxNotAvailable();
 		return handleHostPluginCheck(
 			this.db,
 			this.storage,
@@ -1990,6 +1993,7 @@ export class EmDashRuntime {
 		expectedVersion: string | null,
 	): Promise<ApiResult<HostPluginInstallResult>> {
 		if (!this.config.hostPlugins) return hostPluginsDisabled();
+		if (this.runtimeDeps.sandboxBypassed) return sandboxNotAvailable();
 		const observed: { previous: PluginState | null } = { previous: null };
 		const result = await handleHostPluginInstall(this.db, this.storage, sandboxRunner, bundle, {
 			...this.hostPluginOptions(expectedVersion),
