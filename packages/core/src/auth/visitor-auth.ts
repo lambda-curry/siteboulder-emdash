@@ -162,10 +162,10 @@ function getPendingEnrollmentHash(raw: string | null | undefined): string | null
  * - exists and is not disabled
  * - role is strictly Role.SUBSCRIBER (10)
  * - has no `external:*` linked account in `oauth_accounts`
- * - does not carry an incomplete pending-enrollment marker in `users.data`
+ * - is not an incomplete 0-passkey pending enrollment row
  */
 export async function isEligibleVisitorUser(
-	adapter: Pick<AuthAdapter, "getOAuthAccountsByUserId">,
+	adapter: Pick<AuthAdapter, "getOAuthAccountsByUserId" | "countCredentialsByUserId">,
 	user: User | null | undefined,
 	db?: Kysely<Database>,
 ): Promise<boolean> {
@@ -177,7 +177,10 @@ export async function isEligibleVisitorUser(
 			.select("data")
 			.where("id", "=", user.id)
 			.executeTakeFirst();
-		if (getPendingEnrollmentHash(row?.data) !== null) return false;
+		if (getPendingEnrollmentHash(row?.data) !== null) {
+			const credCount = await adapter.countCredentialsByUserId(user.id);
+			if (credCount === 0) return false;
+		}
 	}
 	const linkedAccounts = await adapter.getOAuthAccountsByUserId(user.id);
 	return !linkedAccounts.some((account) => account.provider.startsWith("external:"));
@@ -197,17 +200,52 @@ async function isIncompletePendingVisitorRow(
 }
 
 /**
+ * Atomically delete a pending visitor row ONLY if it still carries the exact
+ * pending `data` payload, is an active Subscriber, has zero passkey credentials,
+ * and has no `external:*` OAuth account links. Prevents TOCTOU races where
+ * cleanup pauses while enrollment finishes and persists a passkey.
+ */
+async function deletePendingVisitorUserAtomically(
+	db: Kysely<Database>,
+	userId: string,
+	expectedData: string,
+): Promise<void> {
+	await db
+		.deleteFrom("users")
+		.where("id", "=", userId)
+		.where("role", "=", Role.SUBSCRIBER)
+		.where("disabled", "=", 0)
+		.where("data", "=", expectedData)
+		.where(({ not, exists, selectFrom }) =>
+			not(
+				exists(
+					selectFrom("credentials").select("id").whereRef("credentials.user_id", "=", "users.id"),
+				),
+			),
+		)
+		.where(({ not, exists, selectFrom }) =>
+			not(
+				exists(
+					selectFrom("oauth_accounts")
+						.select("id")
+						.whereRef("oauth_accounts.user_id", "=", "users.id")
+						.where("oauth_accounts.provider", "like", "external:%"),
+				),
+			),
+		)
+		.execute();
+}
+
+/**
  * Remove a stale incomplete visitor user row (left behind only if both passkey
  * persistence and its compensating delete failed on a prior attempt) so a fresh
  * signup request or admin invite for that email is never blocked by USER_EXISTS.
  */
 export async function cleanupStalePendingVisitorUser(
 	db: Kysely<Database>,
-	adapter: Pick<
-		AuthAdapter,
-		"countCredentialsByUserId" | "getOAuthAccountsByUserId" | "deleteUser"
-	>,
+	adapter: Pick<AuthAdapter, "countCredentialsByUserId" | "getOAuthAccountsByUserId">,
 	email: string,
+	beforeDelete?: () => Promise<void>,
 ): Promise<void> {
 	const normalized = email.toLowerCase().trim();
 	const row = await db
@@ -215,9 +253,10 @@ export async function cleanupStalePendingVisitorUser(
 		.select(["id", "role", "disabled", "data"])
 		.where("email", "=", normalized)
 		.executeTakeFirst();
-	if (!row) return;
+	if (!row || !row.data) return;
 	if (await isIncompletePendingVisitorRow(adapter, row)) {
-		await adapter.deleteUser(row.id);
+		if (beforeDelete) await beforeDelete();
+		await deletePendingVisitorUserAtomically(db, row.id, row.data);
 	}
 }
 
@@ -248,9 +287,15 @@ export async function completeVisitorEnrollment(params: {
 		verified: VerifiedRegistration,
 		name: string,
 	) => Promise<unknown>;
+	deletePendingUser?: (userId: string, expectedData: string) => Promise<void>;
+	clearPendingMarker?: (userId: string) => Promise<void>;
 }): Promise<User> {
 	const { db, adapter, token, tokenType, name, verified } = params;
 	const savePasskey = params.persistPasskey ?? registerPasskey;
+	const deletePending =
+		params.deletePendingUser ??
+		((userId: string, expectedData: string) =>
+			deletePendingVisitorUserAtomically(db, userId, expectedData));
 	const tokenHash = hashToken(token);
 
 	const validated =
@@ -292,6 +337,7 @@ export async function completeVisitorEnrollment(params: {
 
 	let user: User;
 	let createdFresh = false;
+	let pendingDataJson: string;
 	if (existingRow) {
 		if (!(await isIncompletePendingVisitorRow(adapter, existingRow))) {
 			if (tokenType === "email_verify") {
@@ -301,7 +347,7 @@ export async function completeVisitorEnrollment(params: {
 		}
 		// Resume interrupted pending enrollment (either same token retry or replacement token).
 		const nowIso = new Date().toISOString();
-		const updatedData = JSON.stringify({
+		pendingDataJson = JSON.stringify({
 			...parseUserData(existingRow.data),
 			[PENDING_VISITOR_ENROLLMENT_KEY]: tokenHash,
 		});
@@ -309,7 +355,7 @@ export async function completeVisitorEnrollment(params: {
 			.updateTable("users")
 			.set({
 				name: trimmedName ?? existingRow.name,
-				data: updatedData,
+				data: pendingDataJson,
 				updated_at: nowIso,
 			})
 			.where("id", "=", existingRow.id)
@@ -329,7 +375,7 @@ export async function completeVisitorEnrollment(params: {
 	} else {
 		const id = ulid();
 		const nowIso = new Date().toISOString();
-		const pendingData = JSON.stringify({ [PENDING_VISITOR_ENROLLMENT_KEY]: tokenHash });
+		pendingDataJson = JSON.stringify({ [PENDING_VISITOR_ENROLLMENT_KEY]: tokenHash });
 		await db
 			.insertInto("users")
 			.values({
@@ -339,7 +385,7 @@ export async function completeVisitorEnrollment(params: {
 				avatar_url: null,
 				role: Role.SUBSCRIBER,
 				email_verified: 1,
-				data: pendingData,
+				data: pendingDataJson,
 				disabled: 0,
 				created_at: nowIso,
 				updated_at: nowIso,
@@ -365,10 +411,10 @@ export async function completeVisitorEnrollment(params: {
 	} catch (credError) {
 		if (createdFresh) {
 			try {
-				await adapter.deleteUser(user.id);
+				await deletePending(user.id, pendingDataJson);
 			} catch (cleanupError) {
 				console.error(
-					"[visitor-auth] compensating user delete failed; pending row remains resumable:",
+					"[visitor-auth] compensating pending-user delete failed; row remains resumable:",
 					cleanupError,
 				);
 			}
@@ -390,21 +436,36 @@ export async function completeVisitorEnrollment(params: {
 		throw new InviteError("invalid_token", "Invalid or expired invite");
 	}
 
-	// Clear the pending marker so the finalized account is eligible for login/recovery.
-	const currentRow = await db
-		.selectFrom("users")
-		.select("data")
-		.where("id", "=", user.id)
-		.executeTakeFirst();
-	const currentData = parseUserData(currentRow?.data);
-	if (currentData && PENDING_VISITOR_ENROLLMENT_KEY in currentData) {
-		delete currentData[PENDING_VISITOR_ENROLLMENT_KEY];
-		const finalizedData = Object.keys(currentData).length > 0 ? JSON.stringify(currentData) : null;
-		await db
-			.updateTable("users")
-			.set({ data: finalizedData, updated_at: new Date().toISOString() })
-			.where("id", "=", user.id)
-			.execute();
+	// Best-effort clear of the pending marker. Even if this final housekeeping write
+	// fails transiently, the user + passkey are durably committed, `isEligibleVisitorUser`
+	// treats any Subscriber with >= 1 passkey as eligible, and atomic pending cleanup
+	// never deletes users that have a credential.
+	try {
+		if (params.clearPendingMarker) {
+			await params.clearPendingMarker(user.id);
+		} else {
+			const currentRow = await db
+				.selectFrom("users")
+				.select("data")
+				.where("id", "=", user.id)
+				.executeTakeFirst();
+			const currentData = parseUserData(currentRow?.data);
+			if (currentData && PENDING_VISITOR_ENROLLMENT_KEY in currentData) {
+				delete currentData[PENDING_VISITOR_ENROLLMENT_KEY];
+				const finalizedData =
+					Object.keys(currentData).length > 0 ? JSON.stringify(currentData) : null;
+				await db
+					.updateTable("users")
+					.set({ data: finalizedData, updated_at: new Date().toISOString() })
+					.where("id", "=", user.id)
+					.execute();
+			}
+		}
+	} catch (finalizeError) {
+		console.error(
+			"[visitor-auth] non-fatal pending marker cleanup error after credential commit:",
+			finalizeError,
+		);
 	}
 
 	return user;
