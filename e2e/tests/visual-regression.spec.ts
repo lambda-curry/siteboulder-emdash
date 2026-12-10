@@ -182,6 +182,27 @@ async function pinCurrentUserId(admin: AdminPage): Promise<void> {
 	});
 }
 
+// CoreUpdateBanner polls GET /_emdash/api/admin/core-update, which reads the live
+// npm registry. Stub it so external releases (e.g. 1.7.1) do not push dashboard
+// screenshots out of alignment with committed baselines.
+async function pinCoreUpdateStatus(admin: AdminPage): Promise<void> {
+	await admin.page.route("**/_emdash/api/admin/core-update", async (route) => {
+		if (route.request().method() !== "GET") return route.fallback();
+		await route.fulfill({
+			status: 200,
+			contentType: "application/json",
+			json: {
+				data: {
+					current: "dev",
+					latest: null,
+					updateAvailable: false,
+					checkedAt: null,
+				},
+			},
+		});
+	});
+}
+
 /**
  * Navigate to an admin path and wait for it to be ready without relying on any
  * localized selectors. The shared AdminPage.waitForShell() matches the sidebar
@@ -283,6 +304,7 @@ test.describe("visual regression", () => {
 		await admin.devBypassAuth();
 		await admin.page.clock.setFixedTime(FIXED_VISUAL_TIME);
 		await pinCurrentUserId(admin);
+		await pinCoreUpdateStatus(admin);
 	});
 
 	test.afterEach(async ({ admin }) => {
