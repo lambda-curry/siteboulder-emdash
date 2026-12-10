@@ -140,6 +140,7 @@ export function getAuthoritativeClientIpHeaders(config: EmDashConfig | null | un
 }
 
 const PENDING_VISITOR_ENROLLMENT_KEY = "_sbo_pending_visitor_enrollment";
+const PENDING_VISITOR_ATTEMPT_KEY = "_sbo_pending_visitor_attempt";
 const CONSUMED_VISITOR_ENROLLMENT_TYPE = "consumed_visitor_enrollment";
 const RECEIPT_NO_EXPIRY = "9999-12-31T23:59:59.999Z";
 
@@ -322,10 +323,16 @@ export async function completeVisitorEnrollment(params: {
 		name: string,
 	) => Promise<unknown>;
 	deletePendingUser?: (userId: string, expectedData: string) => Promise<void>;
+	deleteUncommittedCredential?: (
+		userId: string,
+		credentialId: string,
+		expectedPendingData: string,
+	) => Promise<void>;
 	consumeEnrollmentToken?: (
 		tokenHash: string,
 		tokenType: "email_verify" | "invite",
 		userId: string,
+		expectedPendingData: string,
 	) => Promise<boolean>;
 	clearPendingMarker?: (userId: string, tokenHash: string) => Promise<void>;
 }): Promise<User> {
@@ -335,9 +342,49 @@ export async function completeVisitorEnrollment(params: {
 		params.deletePendingUser ??
 		((userId: string, expectedData: string) =>
 			deletePendingVisitorUserAtomically(db, userId, expectedData));
+	const deleteUncommittedCredential =
+		params.deleteUncommittedCredential ??
+		(async (userId: string, credentialId: string, expectedPendingData: string): Promise<void> => {
+			await db
+				.deleteFrom("credentials")
+				.where("id", "=", credentialId)
+				.where("user_id", "=", userId)
+				.where(({ or, and, exists, not, selectFrom }) =>
+					or([
+						and([
+							exists(
+								selectFrom("users")
+									.select("id")
+									.where("users.id", "=", userId)
+									.where("users.data", "=", expectedPendingData),
+							),
+							not(
+								exists(
+									selectFrom("auth_tokens")
+										.select("hash")
+										.where("auth_tokens.user_id", "=", userId)
+										.where("auth_tokens.type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE),
+								),
+							),
+						]),
+						exists(
+							selectFrom("credentials as other_creds")
+								.select("other_creds.id")
+								.where("other_creds.user_id", "=", userId)
+								.where("other_creds.id", "!=", credentialId),
+						),
+					]),
+				)
+				.execute();
+		});
 	const consumeTokenWithReceipt =
 		params.consumeEnrollmentToken ??
-		(async (hash: string, type: "email_verify" | "invite", userId: string): Promise<boolean> => {
+		(async (
+			hash: string,
+			type: "email_verify" | "invite",
+			userId: string,
+			expectedPendingData: string,
+		): Promise<boolean> => {
 			const updated = await db
 				.updateTable("auth_tokens")
 				.set({
@@ -350,7 +397,11 @@ export async function completeVisitorEnrollment(params: {
 				.where("expires_at", ">", new Date().toISOString())
 				.where(({ exists, selectFrom }) =>
 					exists(
-						selectFrom("users").select("id").where("id", "=", userId).where("disabled", "=", 0),
+						selectFrom("users")
+							.select("id")
+							.where("id", "=", userId)
+							.where("disabled", "=", 0)
+							.where("data", "=", expectedPendingData),
 					),
 				)
 				.returning(["hash"])
@@ -358,6 +409,7 @@ export async function completeVisitorEnrollment(params: {
 			return updated !== undefined;
 		});
 	const tokenHash = hashToken(token);
+	const attemptId = ulid();
 
 	const validated =
 		tokenType === "email_verify"
@@ -413,6 +465,7 @@ export async function completeVisitorEnrollment(params: {
 		pendingDataJson = JSON.stringify({
 			...parseUserData(existingRow.data),
 			[PENDING_VISITOR_ENROLLMENT_KEY]: tokenHash,
+			[PENDING_VISITOR_ATTEMPT_KEY]: attemptId,
 		});
 		const resumed = await db
 			.updateTable("users")
@@ -468,7 +521,10 @@ export async function completeVisitorEnrollment(params: {
 	} else {
 		const id = ulid();
 		const nowIso = new Date().toISOString();
-		pendingDataJson = JSON.stringify({ [PENDING_VISITOR_ENROLLMENT_KEY]: tokenHash });
+		pendingDataJson = JSON.stringify({
+			[PENDING_VISITOR_ENROLLMENT_KEY]: tokenHash,
+			[PENDING_VISITOR_ATTEMPT_KEY]: attemptId,
+		});
 		await db
 			.insertInto("users")
 			.values({
@@ -499,6 +555,7 @@ export async function completeVisitorEnrollment(params: {
 		};
 	}
 
+	let savedPasskeyThisAttempt = false;
 	try {
 		const existingCred = await adapter.getCredentialById(verified.credentialId);
 		if (!existingCred || existingCred.userId !== user.id) {
@@ -506,6 +563,14 @@ export async function completeVisitorEnrollment(params: {
 				await db
 					.deleteFrom("credentials")
 					.where("user_id", "=", user.id)
+					.where(({ exists, selectFrom }) =>
+						exists(
+							selectFrom("users")
+								.select("id")
+								.where("users.id", "=", user.id)
+								.where("users.data", "=", pendingDataJson),
+						),
+					)
 					.where(({ not, exists, selectFrom }) =>
 						not(
 							exists(
@@ -517,8 +582,21 @@ export async function completeVisitorEnrollment(params: {
 						),
 					)
 					.execute();
+				const stillPendingAttempt = await db
+					.selectFrom("users")
+					.select("id")
+					.where("id", "=", user.id)
+					.where("data", "=", pendingDataJson)
+					.executeTakeFirst();
+				if (!stillPendingAttempt) {
+					if (tokenType === "email_verify") {
+						throw new SignupError("invalid_token", "Invalid or expired verification");
+					}
+					throw new InviteError("invalid_token", "Invalid or expired invite");
+				}
 			}
 			await savePasskey(adapter, user.id, verified, "Initial passkey");
+			savedPasskeyThisAttempt = true;
 		}
 	} catch (credError) {
 		if (createdFresh) {
@@ -536,17 +614,21 @@ export async function completeVisitorEnrollment(params: {
 
 	let consumed: boolean;
 	try {
-		consumed = await consumeTokenWithReceipt(tokenHash, tokenType, user.id);
+		consumed = await consumeTokenWithReceipt(tokenHash, tokenType, user.id, pendingDataJson);
 	} catch (consumeError) {
-		// Token was NOT consumed: best-effort remove the uncommitted credential so
-		// cleanup can reclaim the row; even if this fails, `isEligibleVisitorUser`
-		// strictly rejects the user until a `consumed_visitor_enrollment` receipt exists.
-		await adapter.deleteCredential(verified.credentialId).catch((cleanupError: unknown) => {
-			console.error(
-				"[visitor-auth] failed to remove uncommitted passkey after token consumption error:",
-				cleanupError,
+		// Token was NOT consumed: best-effort remove ONLY this attempt's uncommitted
+		// credential; even if cleanup fails, `isEligibleVisitorUser` strictly rejects
+		// the user until a `consumed_visitor_enrollment` receipt exists.
+		if (savedPasskeyThisAttempt) {
+			await deleteUncommittedCredential(user.id, verified.credentialId, pendingDataJson).catch(
+				(cleanupError: unknown) => {
+					console.error(
+						"[visitor-auth] failed to remove uncommitted passkey after token consumption error:",
+						cleanupError,
+					);
+				},
 			);
-		});
+		}
 		if (createdFresh) {
 			await deletePending(user.id, pendingDataJson).catch(() => {});
 		}
@@ -554,47 +636,53 @@ export async function completeVisitorEnrollment(params: {
 	}
 
 	if (!consumed) {
-		await adapter.deleteCredential(verified.credentialId).catch((cleanupError: unknown) => {
-			console.error(
-				"[visitor-auth] failed to remove losing-race passkey credential:",
-				cleanupError,
+		if (savedPasskeyThisAttempt) {
+			await deleteUncommittedCredential(user.id, verified.credentialId, pendingDataJson).catch(
+				(cleanupError: unknown) => {
+					console.error(
+						"[visitor-auth] failed to remove losing-race passkey credential:",
+						cleanupError,
+					);
+				},
 			);
-		});
+		}
 		if (tokenType === "email_verify") {
 			throw new SignupError("invalid_token", "Invalid or expired verification");
 		}
 		throw new InviteError("invalid_token", "Invalid or expired invite");
 	}
 
-	// Best-effort housekeeping: clear the pending marker in `users.data` FIRST,
-	// then delete the `consumed_visitor_enrollment` receipt from `auth_tokens`.
-	// If either write fails transiently, the durable receipt remains in `auth_tokens`,
-	// so `isEligibleVisitorUser` stays `true` and atomic cleanup never deletes the user.
+	// Best-effort housekeeping: clear the pending markers in `users.data` FIRST
+	// (guarded on this attempt's exact `pendingDataJson`), then delete the
+	// `consumed_visitor_enrollment` receipt from `auth_tokens` ONLY if `users.data`
+	// was cleared. If either write fails transiently, the durable receipt remains in
+	// `auth_tokens`, so `isEligibleVisitorUser` stays `true` and atomic cleanup never
+	// deletes the user.
 	try {
 		if (params.clearPendingMarker) {
 			await params.clearPendingMarker(user.id, tokenHash);
 		} else {
-			const currentRow = await db
-				.selectFrom("users")
-				.select("data")
-				.where("id", "=", user.id)
-				.executeTakeFirst();
-			const currentData = parseUserData(currentRow?.data);
-			if (currentData && PENDING_VISITOR_ENROLLMENT_KEY in currentData) {
+			const currentData = parseUserData(pendingDataJson);
+			if (currentData) {
 				delete currentData[PENDING_VISITOR_ENROLLMENT_KEY];
-				const finalizedData =
-					Object.keys(currentData).length > 0 ? JSON.stringify(currentData) : null;
+				delete currentData[PENDING_VISITOR_ATTEMPT_KEY];
+			}
+			const finalizedData =
+				currentData && Object.keys(currentData).length > 0 ? JSON.stringify(currentData) : null;
+			const cleared = await db
+				.updateTable("users")
+				.set({ data: finalizedData, updated_at: new Date().toISOString() })
+				.where("id", "=", user.id)
+				.where("data", "=", pendingDataJson)
+				.returning(["id"])
+				.executeTakeFirst();
+			if (cleared) {
 				await db
-					.updateTable("users")
-					.set({ data: finalizedData, updated_at: new Date().toISOString() })
-					.where("id", "=", user.id)
+					.deleteFrom("auth_tokens")
+					.where("hash", "=", tokenHash)
+					.where("type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE)
 					.execute();
 			}
-			await db
-				.deleteFrom("auth_tokens")
-				.where("hash", "=", tokenHash)
-				.where("type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE)
-				.execute();
 		}
 	} catch (finalizeError) {
 		console.error(
