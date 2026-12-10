@@ -144,7 +144,31 @@ export const PUT: APIRoute = async ({ params, request, locals, cache }) => {
 		await invalidateRouteCache(cache, [collection, resolvedId]);
 	}
 
-	return unwrapResult(result);
+	const response = unwrapResult(result);
+	if (result.success && response.ok) {
+		const data =
+			result.data && typeof result.data === "object"
+				? (result.data as {
+						item?: { draftRevisionId?: string | null; liveRevisionId?: string | null };
+						_rev?: string;
+					})
+				: undefined;
+		const savedRev = result.saved?.rev ?? data?._rev;
+		const savedDraftRev =
+			"savedDraftRevisionId" in result &&
+			(typeof result.savedDraftRevisionId === "string" || result.savedDraftRevisionId === null)
+				? result.savedDraftRevisionId
+				: data?.item?.draftRevisionId;
+		const liveRev = data?.item?.liveRevisionId;
+		if (typeof savedRev === "string") response.headers.set("x-emdash-saved-rev", savedRev);
+		if (typeof savedDraftRev === "string" || savedDraftRev === null) {
+			response.headers.set("x-emdash-saved-draft-rev", savedDraftRev ?? "");
+		}
+		if (typeof liveRev === "string" || liveRev === null) {
+			response.headers.set("x-emdash-live-rev", liveRev ?? "");
+		}
+	}
+	return response;
 };
 
 export const DELETE: APIRoute = async ({ params, locals, url, cache }) => {

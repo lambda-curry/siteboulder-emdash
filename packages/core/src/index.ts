@@ -185,7 +185,11 @@ export type {
 
 // Request context (ALS-based ambient state for query functions)
 export { getRequestContext, runWithContext } from "./request-context.js";
-export type { EmDashRequestContext } from "./request-context.js";
+export type {
+	CollectionDraftSelection,
+	DraftSelectionMap,
+	EmDashRequestContext,
+} from "./request-context.js";
 
 // Defer work past the response, using the host's waitUntil when there is one
 export { after } from "./after.js";

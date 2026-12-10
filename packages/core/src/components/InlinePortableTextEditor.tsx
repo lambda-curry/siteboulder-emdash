@@ -51,6 +51,30 @@ import {
 
 // ── Helpers ────────────────────────────────────────────────────────
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+/** Parse error metadata from a failed PUT response, if JSON is present. */
+async function parseSaveFailure(
+	response: Response,
+): Promise<{ code?: string; message?: string; details?: Record<string, unknown> }> {
+	try {
+		const body: unknown = await response.json();
+		if (!isPlainRecord(body)) return {};
+		const errVal = body.error;
+		if (!isPlainRecord(errVal)) return {};
+		const code = typeof errVal.code === "string" ? errVal.code : undefined;
+		const message = typeof errVal.message === "string" ? errVal.message : undefined;
+		const details = isPlainRecord(body.details)
+			? Object.fromEntries(Object.entries(body.details))
+			: undefined;
+		return { code, message, details };
+	} catch {
+		return {};
+	}
+}
+
 /** The entry revision a successful save response reports, if it has one. */
 async function savedRev(response: Response): Promise<string | undefined> {
 	try {
@@ -113,6 +137,9 @@ export interface InlinePortableTextEditorProps {
 	collection: string;
 	entryId: string;
 	field: string;
+	rev?: string;
+	disableEditorialComments?: boolean;
+	managedHost?: boolean;
 	tablePlaceholder?: string;
 }
 
@@ -121,6 +148,9 @@ export function InlinePortableTextEditor({
 	collection,
 	entryId,
 	field,
+	rev,
+	disableEditorialComments = false,
+	managedHost = false,
 	tablePlaceholder = DEFAULT_TABLE_PLACEHOLDER,
 }: InlinePortableTextEditorProps) {
 	const initialRef = React.useRef(value);
@@ -128,8 +158,31 @@ export function InlinePortableTextEditor({
 	// produced, then the one each successful save sent. `save()` does nothing
 	// while the current document is structurally equal to it (`Node.eq`).
 	const savedDocRef = React.useRef<Editor["state"]["doc"] | null>(null);
+	const revRef = React.useRef<string | undefined>(rev);
 	const savingRef = React.useRef(false);
 	const editorRef = React.useRef<ReturnType<typeof useEditor>>(null);
+
+	React.useEffect(() => {
+		if (rev !== undefined) revRef.current = rev;
+	}, [rev]);
+
+	React.useEffect(() => {
+		const onContentChanged = (event: Event) => {
+			if (!(event instanceof CustomEvent)) return;
+			const detail: unknown = event.detail;
+			if (!detail || typeof detail !== "object") return;
+			const dCollection = "collection" in detail ? detail.collection : undefined;
+			const dId = "id" in detail ? detail.id : undefined;
+			const dRev = "rev" in detail ? detail.rev : undefined;
+			if (dCollection === collection && dId === entryId && typeof dRev === "string") {
+				revRef.current = dRev;
+			}
+		};
+		document.addEventListener("emdash:content-changed", onContentChanged);
+		return () => {
+			document.removeEventListener("emdash:content-changed", onContentChanged);
+		};
+	}, [collection, entryId]);
 
 	// Where the image picker that `/image` opened will put the image.
 	const [imagePickerAt, setImagePickerAt] = React.useState<number | null>(null);
@@ -241,13 +294,18 @@ export function InlinePortableTextEditor({
 			document.dispatchEvent(new CustomEvent("emdash:save-pending", { detail: { done } }));
 			try {
 				const blocks = getBlocks();
+				const currentRev = revRef.current;
 				const res = await fetch(
 					`/_emdash/api/content/${encodeURIComponent(collection)}/${encodeURIComponent(entryId)}`,
 					{
 						method: "PUT",
 						credentials: "same-origin",
 						headers: { "Content-Type": "application/json", "X-EmDash-Request": "1" },
-						body: JSON.stringify({ data: { [field]: blocks }, skipRevision: true }),
+						body: JSON.stringify({
+							data: { [field]: blocks },
+							skipRevision: true,
+							...(currentRev ? { _rev: currentRev } : {}),
+						}),
 						keepalive: options?.keepalive ?? false,
 					},
 				);
@@ -256,26 +314,49 @@ export function InlinePortableTextEditor({
 					setSaveError(null);
 					initialRef.current = blocks;
 					savedDocRef.current = doc;
-					const rev = await savedRev(res);
-					unsyncedRevRef.current = syncAnchorsRef.current(rev, doc) ? null : { rev };
+					const nextRev = await savedRev(res);
+					if (nextRev) revRef.current = nextRev;
+					unsyncedRevRef.current = syncAnchorsRef.current(nextRev, doc) ? null : { rev: nextRev };
 					document.dispatchEvent(new CustomEvent("emdash:save", { detail: { state: "saved" } }));
 					document.dispatchEvent(
 						new CustomEvent("emdash:content-changed", {
-							detail: { collection, id: entryId },
+							detail: {
+								collection,
+								id: entryId,
+								...(nextRev ? { rev: nextRev } : {}),
+							},
 						}),
 					);
 				} else {
-					setSaveError(`Save failed: ${res.status}`);
-					document.dispatchEvent(new CustomEvent("emdash:save", { detail: { state: "error" } }));
-					console.error("Save failed:", res.status);
+					const failure = await parseSaveFailure(res);
+					const errorMessage = failure.message || `Save failed: ${res.status}`;
+					setSaveError(errorMessage);
+					document.dispatchEvent(
+						new CustomEvent("emdash:save", {
+							detail: {
+								state: "error",
+								status: res.status,
+								...(failure.code ? { code: failure.code } : {}),
+								...(failure.message ? { message: failure.message } : {}),
+								collection,
+								id: entryId,
+								...(failure.details ? { details: failure.details } : {}),
+							},
+						}),
+					);
+					console.error("Save failed:", res.status, failure.code ?? "");
 				}
 			} catch (err) {
-				setSaveError(
+				const errorMessage =
 					err instanceof UnsupportedPortableTextMarksError
 						? `Save failed: unsupported formatting (${err.marks.join(", ")}).`
-						: "Save failed. Please try again.",
+						: "Save failed. Please try again.";
+				setSaveError(errorMessage);
+				document.dispatchEvent(
+					new CustomEvent("emdash:save", {
+						detail: { state: "error", message: errorMessage },
+					}),
 				);
-				document.dispatchEvent(new CustomEvent("emdash:save", { detail: { state: "error" } }));
 				console.error("Save failed:", err);
 			} finally {
 				savingRef.current = false;
@@ -354,6 +435,7 @@ export function InlinePortableTextEditor({
 		entryId,
 		field,
 		beforeDraft: saveBeforeDraft,
+		enabled: !disableEditorialComments,
 	});
 	saveRef.current = () => void save();
 	syncAnchorsRef.current = editorialComments.syncAnchors;
@@ -520,6 +602,7 @@ export function InlinePortableTextEditor({
 					reference={caretReference}
 					gap={6}
 					label="Insert image"
+					libraryOnly={managedHost}
 					onChoose={(image) => {
 						insertImage(editor, imagePickerAt, image);
 						editor.view.focus();

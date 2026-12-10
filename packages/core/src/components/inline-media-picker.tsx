@@ -199,9 +199,13 @@ async function loadListing(source: Source, page: number, signal: AbortSignal): P
 }
 
 /** The library, then the media providers the site has set up that can list their images. */
-function useSources(): Source[] {
+function useSources(libraryOnly = false): Source[] {
 	const [sources, setSources] = React.useState<Source[]>([LIBRARY]);
 	React.useEffect(() => {
+		if (libraryOnly) {
+			setSources([LIBRARY]);
+			return;
+		}
 		const controller = new AbortController();
 		void (async () => {
 			try {
@@ -223,7 +227,7 @@ function useSources(): Source[] {
 			}
 		})();
 		return () => controller.abort();
-	}, []);
+	}, [libraryOnly]);
 	return sources;
 }
 
@@ -323,6 +327,7 @@ export function InlineMediaPicker({
 	label,
 	current,
 	fromToolbar = false,
+	libraryOnly = false,
 	onChoose,
 	onClose,
 }: {
@@ -341,6 +346,8 @@ export function InlineMediaPicker({
 	current?: { provider: string; mediaId: string };
 	/** Opened from a selection toolbar, which stays while the picker has focus. */
 	fromToolbar?: boolean;
+	/** Skip querying external media provider routes on managed preview hosts. */
+	libraryOnly?: boolean;
 	onChoose: (image: ChosenImage) => void;
 	/**
 	 * Escape closes the picker, as does scrolling the page under it. So does
@@ -356,7 +363,7 @@ export function InlineMediaPicker({
 	onCloseRef.current = onClose;
 	const gridId = React.useId();
 
-	const sources = useSources();
+	const sources = useSources(libraryOnly);
 	const [sourceId, setSourceId] = React.useState(LIBRARY.id);
 	const source = sources.find((candidate) => candidate.id === sourceId) ?? LIBRARY;
 	const fromLibrary = source.id === LIBRARY.id;

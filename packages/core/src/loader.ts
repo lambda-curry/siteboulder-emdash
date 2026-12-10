@@ -14,6 +14,7 @@
 import type { LiveLoader } from "astro/loaders";
 import { Kysely, type RawBuilder, sql, type Dialect, type SqlBool } from "kysely";
 
+import { encodeRev } from "./api/rev.js";
 import { buildStatusCondition, isPostgres } from "./database/dialect-helpers.js";
 import { kyselyLogOption } from "./database/instrumentation.js";
 import { jsonTextValues } from "./database/json-recordset.js";
@@ -34,7 +35,12 @@ import {
 } from "./i18n/query.js";
 import type { Database } from "./index.js";
 import { primeSeoPanel } from "./page/seo-panel.js";
-import { getRequestContext } from "./request-context.js";
+import {
+	type CollectionDraftSelection,
+	ENTRY_REV,
+	getRequestContext,
+	matchesIncludedDraftLifecycle,
+} from "./request-context.js";
 import { setEntryTitleField } from "./seo/title-field.js";
 import { chunks, SQL_BATCH_SIZE } from "./utils/chunks.js";
 import {
@@ -669,6 +675,56 @@ function stashSortValue(
 		configurable: false,
 		writable: false,
 	});
+	stashEditRev(data, row);
+}
+
+function stashEditRev(data: Record<string, unknown>, row: Record<string, unknown>): void {
+	if (!getRequestContext()?.editMode) return;
+	const version = row.version;
+	const updatedAt = row.updated_at;
+	if (typeof version !== "number" || typeof updatedAt !== "string" || !updatedAt) return;
+	Object.defineProperty(data, ENTRY_REV, {
+		value: encodeRev({ version, updatedAt }),
+		enumerable: false,
+		configurable: true,
+		writable: false,
+	});
+}
+
+function buildIncludedDraftCondition(
+	db: Kysely<Database>,
+	scope: CollectionDraftSelection,
+	options: { alias?: string; pinId?: boolean } = {},
+): RawBuilder<unknown> | null {
+	if (scope.size === 0) return null;
+	const prefix = options.alias ? `${options.alias}.` : "";
+	const idCol =
+		options.pinId && !isPostgres(db) ? sql`+${sql.ref(`${prefix}id`)}` : sql.ref(`${prefix}id`);
+	const liveCol = sql.ref(`${prefix}live_revision_id`);
+	const nullLiveIds: string[] = [];
+	const matchedPairs: Array<[string, string]> = [];
+	for (const [id, liveRevisionId] of scope) {
+		if (liveRevisionId === null) {
+			nullLiveIds.push(id);
+		} else {
+			matchedPairs.push([id, liveRevisionId]);
+		}
+	}
+	const clauses: RawBuilder<unknown>[] = [];
+	if (nullLiveIds.length > 0) {
+		clauses.push(sql`(${idCol} IN (${jsonTextValues(db, nullLiveIds)}) AND ${liveCol} IS NULL)`);
+	}
+	if (matchedPairs.length > 0) {
+		const matchedIds = matchedPairs.map(([id]) => id);
+		const pairsPayload = JSON.stringify(matchedPairs);
+		const pairMatch = isPostgres(db)
+			? sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${pairsPayload}::jsonb) AS _sel WHERE _sel->>0 = ${idCol} AND _sel->>1 = ${liveCol})`
+			: sql`EXISTS (SELECT 1 FROM json_each(${pairsPayload}) AS _sel WHERE json_extract(_sel.value, '$[0]') = ${idCol} AND json_extract(_sel.value, '$[1]') = ${liveCol})`;
+		clauses.push(sql`(${idCol} IN (${jsonTextValues(db, matchedIds)}) AND ${pairMatch})`);
+	}
+	const first = clauses[0];
+	if (!first) return null;
+	return clauses.length === 1 ? first : sql`(${sql.join(clauses, sql` OR `)})`;
 }
 
 /**
@@ -687,15 +743,22 @@ async function loadDraftRevisions(
 	for (const row of rows) {
 		const draftId = rowStr(row, "draft_revision_id");
 		if (!draftId) continue;
-		if (
+		const id = rowStr(row, "id");
+		if (typeof scope === "object" && "selection" in scope) {
+			if (
+				!matchesIncludedDraftLifecycle(scope.selection, id, rowStr(row, "live_revision_id") || null)
+			) {
+				continue;
+			}
+		} else if (
 			scope !== "all" &&
-			scope.id !== rowStr(row, "id") &&
+			scope.id !== id &&
 			scope.id !== rowStr(row, "slug") &&
 			scope.id !== entryIdForRow(row)
 		) {
 			continue;
 		}
-		wanted.set(draftId, rowStr(row, "id"));
+		wanted.set(draftId, id);
 	}
 	for (const ids of chunks([...wanted.keys()], SQL_BATCH_SIZE)) {
 		const result = await sql<{ id: string; data: string }>`
@@ -800,12 +863,23 @@ export interface LoadedEntry {
 export async function loadEntriesByGroups(
 	type: string,
 	translationGroups: string[],
-	options: { publishedOnly?: boolean; localeChain?: readonly string[] } = {},
+	options: {
+		publishedOnly?: boolean;
+		localeChain?: readonly string[];
+		draftSelection?: CollectionDraftSelection;
+	} = {},
 ): Promise<LoadedEntry[]> {
 	if (translationGroups.length === 0) return [];
 	const db = await getDb();
 	const tableName = getTableName(type);
-	const statusFilter = options.publishedOnly ? sql`AND status = ${"published"}` : sql``;
+	const selection = options.draftSelection;
+	const includedCond =
+		options.publishedOnly && selection ? buildIncludedDraftCondition(db, selection) : null;
+	const statusFilter = options.publishedOnly
+		? includedCond
+			? sql`AND (status = ${"published"} OR ${includedCond})`
+			: sql`AND status = ${"published"}`
+		: sql``;
 	const booleanFieldsSelect = foldedBooleanFieldsSelect(db, type);
 	const localeChain = options.localeChain ?? [];
 	const localeCandidates = [
@@ -837,7 +911,15 @@ export async function loadEntriesByGroups(
 				ORDER BY translation_group ASC
 			`.execute(db);
 			const booleanFields = parseFoldedBooleanFields(result.rows[0]);
+			const drafts = selection
+				? await loadDraftRevisions(db, result.rows, { selection })
+				: undefined;
 			for (const row of result.rows) {
+				const draft = drafts?.get(rowStr(row, "id"));
+				if (draft) {
+					entries.push(revisionEntry(row, draft, booleanFields));
+					continue;
+				}
 				entries.push({
 					id: entryIdForRow(row),
 					slug: rowStr(row, "slug"),
@@ -854,6 +936,49 @@ export async function loadEntriesByGroups(
 		throw error;
 	}
 	return entries;
+}
+
+/**
+ * Look up an entry whose slug was renamed in a selectively included staged draft
+ * revision (`revision.data._slug`). Only scans revisions belonging to `selection`.
+ */
+export async function findSelectedDraftEntryIdByStagedSlug(
+	type: string,
+	slug: string,
+	selection: CollectionDraftSelection,
+	locale?: string,
+): Promise<string | undefined> {
+	if (selection.size === 0) return undefined;
+	const db = await getDb();
+	const tableName = getTableName(type);
+	try {
+		const includedCond = buildIncludedDraftCondition(db, selection, { alias: "c" });
+		if (!includedCond) return undefined;
+		const result = await sql<Record<string, unknown>>`
+			SELECT c.id, r.data AS _staged_rev_data
+			FROM ${sql.ref(tableName)} AS c
+			INNER JOIN revisions AS r ON r.id = c.draft_revision_id
+			WHERE c.deleted_at IS NULL
+				AND ${includedCond}
+				${locale ? sql`AND ${localeMatches("c.locale", locale)}` : sql``}
+		`.execute(db);
+		for (const row of result.rows) {
+			const id = rowStr(row, "id");
+			const rawData = row._staged_rev_data;
+			if (typeof rawData !== "string") continue;
+			try {
+				const parsed: unknown = JSON.parse(rawData);
+				if (isRecord(parsed) && parsed._slug === slug) {
+					return id;
+				}
+			} catch {
+				// Ignore corrupt revision payload
+			}
+		}
+	} catch (error) {
+		if (!isMissingTableError(error)) throw error;
+	}
+	return undefined;
 }
 
 function parseFoldedBooleanFields(row: Record<string, unknown> | undefined): Set<string> {
@@ -1420,6 +1545,8 @@ export interface TaxonomyPivotQueryOptions {
 	 * most of the collection.
 	 */
 	driveFromContent?: boolean;
+	/** Included draft lifecycles merged alongside `status` when `draftSelection` is active. */
+	draftSelection?: CollectionDraftSelection;
 }
 
 /**
@@ -1455,6 +1582,7 @@ export function buildTaxonomyPivotQuery(
 		fetchLimit,
 		offset,
 		driveFromContent = false,
+		draftSelection,
 	} = opts;
 
 	const primary = getPrimarySort(orderBy);
@@ -1515,7 +1643,20 @@ export function buildTaxonomyPivotQuery(
 
 	// Authoritative re-check on the joined `ec_*` row.
 	const deletedR = deletedIsNull ? sql`r.deleted_at IS NULL` : sql`r.deleted_at IS NOT NULL`;
-	const statusR = status !== undefined ? sql`AND ${buildStatusCondition(db, status, "r")}` : sql``;
+	const includedCondR =
+		draftSelection && (status === "published" || status === "draft")
+			? buildIncludedDraftCondition(db, draftSelection, { alias: "r" })
+			: null;
+	const statusR =
+		status !== undefined
+			? status === "draft" && draftSelection !== undefined
+				? includedCondR
+					? sql`AND (${buildStatusCondition(db, status, "r")} AND ${includedCondR})`
+					: sql`AND 1 = 0`
+				: status === "published" && includedCondR
+					? sql`AND (${buildStatusCondition(db, status, "r")} OR ${includedCondR})`
+					: sql`AND ${buildStatusCondition(db, status, "r")}`
+			: sql``;
 	const localeR = locale ? sql`AND ${localeMatches("r.locale", locale)}` : sql``;
 
 	if (isIndexedSort) {
@@ -1686,7 +1827,7 @@ export type CollectionFilter = CursorCollectionFilter | OffsetCollectionFilter;
  * entry). Set by `getEmDashCollection` from the request context; not part of
  * the public filter.
  */
-type DraftRevisionScope = "all" | { id: string };
+type DraftRevisionScope = "all" | { id: string } | { selection: CollectionDraftSelection };
 
 type LoaderCollectionFilter = CollectionFilter & { draftRevisions?: DraftRevisionScope };
 
@@ -1703,6 +1844,8 @@ export interface EntryFilter {
 	revisionId?: string;
 	/** Restrict slug resolution to published rows; explicit IDs remain addressable. */
 	publishedOnly?: boolean;
+	/** Selected draft lifecycles also visible during slug resolution when `publishedOnly` is set. */
+	draftSelection?: CollectionDraftSelection;
 	/**
 	 * Locale to scope slug lookup. Only affects slug resolution;
 	 * IDs are globally unique and always resolve regardless of locale.
@@ -1914,6 +2057,16 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 					return { entries: [], cacheHint: { tags: [type] } };
 				}
 
+				const draftSelectionScope =
+					filter?.draftRevisions &&
+					typeof filter.draftRevisions === "object" &&
+					"selection" in filter.draftRevisions
+						? filter.draftRevisions.selection
+						: undefined;
+				if (draftSelectionScope && status === "draft" && draftSelectionScope.size === 0) {
+					return { entries: [], cacheHint: { tags: [type] } };
+				}
+
 				if (taxonomyFilters.length > 0 && Object.keys(fieldFilters).length === 0) {
 					// Pivot-drive fast path (#1834): seek the matching entries on the
 					// denormalized `content_taxonomies` pivot instead of scanning the
@@ -1979,6 +2132,7 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 						fetchLimit,
 						offset,
 						driveFromContent,
+						draftSelection: draftSelectionScope,
 					}).execute(db);
 				} else {
 					// Taxonomy and byline filters are applied as correlated
@@ -2003,9 +2157,21 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 					const idPinned =
 						!isPostgres(db) && Array.isArray(fieldFilters.id) && fieldFilters.id.length > 0;
 					const pin = idPinned ? sql`+` : sql``;
-					const statusCondition = idPinned
+					const baseStatusCondition = idPinned
 						? sql`+${sql.ref("status")} = ${status}`
 						: buildStatusCondition(db, status);
+					const includedCond =
+						draftSelectionScope && (status === "published" || status === "draft")
+							? buildIncludedDraftCondition(db, draftSelectionScope, { pinId: idPinned })
+							: null;
+					const statusCondition =
+						status === "draft" && draftSelectionScope !== undefined
+							? includedCond
+								? sql`(${baseStatusCondition} AND ${includedCond})`
+								: sql`1 = 0`
+							: status === "published" && includedCond
+								? sql`(${baseStatusCondition} OR ${includedCond})`
+								: baseStatusCondition;
 					const localeFilter = locale ? sql`AND ${pin}${localeMatches("locale", locale)}` : sql``;
 					const cursorCond = cursorCondition ? sql`AND ${cursorCondition}` : sql``;
 					const taxonomySlugsAsJson =
@@ -2215,7 +2381,15 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 					)
 					FROM (SELECT ${bylinesExistSelect}, ${booleanFieldsSelect}, ${titleFieldSelect}) AS metadata
 				) AS _emdash_entry_metadata`;
-				const slugVisibility = filter?.publishedOnly ? sql`AND c.status = ${"published"}` : sql``;
+				const slugDraftCond =
+					filter?.publishedOnly && filter?.draftSelection
+						? buildIncludedDraftCondition(db, filter.draftSelection, { alias: "c" })
+						: null;
+				const slugVisibility = filter?.publishedOnly
+					? slugDraftCond
+						? sql`AND (c.status = ${"published"} OR ${slugDraftCond})`
+						: sql`AND c.status = ${"published"}`
+					: sql``;
 				const result = locale
 					? await sql<Record<string, unknown>>`
 							SELECT c.*, ${seoSelect}, ${termsSelect}, ${bylinesSelect}, ${metadataSelect}

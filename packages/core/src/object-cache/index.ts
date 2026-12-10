@@ -543,6 +543,7 @@ function shouldBypass(): boolean {
 	return (
 		ctx.editMode === true ||
 		ctx.preview !== undefined ||
+		ctx.draftSelection !== undefined ||
 		ctx.dbIsIsolated === true ||
 		ctx.routeCacheFill === true
 	);

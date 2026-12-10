@@ -290,6 +290,38 @@ export const onRequest = defineMiddleware(async (context, next) => {
 		);
 	}
 
+	const parentContext = getRequestContext();
+	if (parentContext?.draftSelection !== undefined) {
+		// Selective draft preview / managed visual editing supplied via outer ALS context
+		// (never inferred from inbound HTTP headers/cookies in Astro middleware).
+		// eslint-disable-next-line typescript/no-unsafe-type-assertion -- Astro context includes currentLocale when i18n is configured
+		const locale = (context as { currentLocale?: string }).currentLocale;
+		const routeCache = context.cache;
+		return runWithContext({ ...parentContext, locale }, async () => {
+			const response = keepDraftsUncached(await next(), {
+				hasPreviewToken: false,
+				servesDrafts: !isStoredMediaImageRequest(context),
+				routeCache,
+			});
+			if (parentContext.editMode && toolbarMode !== false) {
+				return injectToolbar(
+					response,
+					async () =>
+						renderToolbar({
+							editMode: true,
+							isPreview: false,
+							labels: await loadVisualEditingToolbarLabels(context.request),
+							hidden: true,
+							editorialComments: false,
+							managedHost: parentContext.managedVisualEditing === true,
+						}),
+					routeCache,
+				);
+			}
+			return response;
+		});
+	}
+
 	// Fast path: check for CMS signals before doing any work
 	const hasEditCookie = !context.isPrerendered && cookies.get("emdash-edit-mode")?.value === "true";
 	const hasPreviewToken = url.searchParams.has("_preview");

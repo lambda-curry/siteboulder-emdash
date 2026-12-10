@@ -1457,9 +1457,16 @@ export const onRequest = defineMiddleware(async (context, next) => {
 		return doInit();
 	};
 
+	const outer = getRequestContext();
 	try {
 		const response = await runWithContext(
-			{ editMode: false, queryRecorder, metrics, hostWaitUntil: () => localsWaitUntil(locals) },
+			{
+				...outer,
+				editMode: outer?.editMode ?? false,
+				queryRecorder,
+				metrics,
+				hostWaitUntil: () => localsWaitUntil(locals),
+			},
 			run,
 		);
 		applyBuildValidator(context);

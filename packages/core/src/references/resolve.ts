@@ -13,6 +13,7 @@ import { RelationRepository } from "../database/repositories/relation.js";
 import { RevisionRepository } from "../database/repositories/revision.js";
 import { getFallbackChain, isI18nEnabled } from "../i18n/config.js";
 import { getDb, loadEntriesByGroups, type LoadedEntry } from "../loader.js";
+import type { CollectionDraftSelection, DraftSelectionMap } from "../request-context.js";
 import { getReferenceFieldMap } from "./field-map.js";
 import {
 	pageStagedGroups,
@@ -47,9 +48,13 @@ export interface ResolveReferencesOptions {
 	 * all.
 	 */
 	serveDrafts: boolean;
+	/** Selective draft inclusions across collections, when active. */
+	draftSelection?: DraftSelectionMap;
 	/** The fields to resolve, by field slug. */
 	selection: ReferenceSelection;
 }
+
+const EMPTY_TARGET_SELECTION: CollectionDraftSelection = new Map();
 
 function pageOptions(query: ReferenceQuery): { limit: number; cursor?: string } {
 	if (query === true) return { limit: REFERENCE_PAGE_LIMIT };
@@ -127,9 +132,13 @@ export async function resolveReferencePages(
 	const variantsByCollection = new Map<string, Map<string, LoadedEntry>>();
 	await Promise.all(
 		Array.from(groupsByCollection, async ([collection, groups]) => {
+			const targetSelection = options.draftSelection
+				? (options.draftSelection.get(collection) ?? EMPTY_TARGET_SELECTION)
+				: undefined;
 			const loaded = await loadEntriesByGroups(collection, [...groups], {
-				publishedOnly: !options.serveDrafts,
+				publishedOnly: targetSelection !== undefined ? true : !options.serveDrafts,
 				localeChain,
+				draftSelection: targetSelection,
 			});
 			const byGroup = new Map<string, LoadedEntry>();
 			for (const entry of loaded) {

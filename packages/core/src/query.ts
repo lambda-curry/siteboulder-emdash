@@ -39,6 +39,7 @@ import {
 	creditsFromFoldedBylines,
 	CURSOR_RAW_VALUES,
 	encodeSortCursor,
+	findSelectedDraftEntryIdByStagedSlug,
 	FOLDED_AUTHOR_BYLINE,
 	FOLDED_BYLINES,
 	FOLDED_BYLINES_EXIST,
@@ -57,7 +58,13 @@ import {
 import { primeSeoPanel } from "./page/seo-panel.js";
 import type { ReferenceQuery, ReferenceSelection } from "./references/types.js";
 import { requestCached } from "./request-cache.js";
-import { getRequestContext } from "./request-context.js";
+import {
+	ENTRY_REV,
+	getRequestContext,
+	matchesIncludedDraftLifecycle,
+	selectedDraftMapForCollection,
+	type DraftSelectionMap,
+} from "./request-context.js";
 import { resetRegisteredCollectionsCache } from "./schema/collection-slugs-cache.js";
 import { compileUrlPattern } from "./schema/url-pattern.js";
 import { getEntryTitleField, setEntryTitleField } from "./seo/title-field.js";
@@ -404,6 +411,7 @@ export interface EditFieldMeta {
 	collection: string;
 	id: string;
 	field: string;
+	rev?: string;
 }
 
 /** Type guard for EditFieldMeta */
@@ -412,7 +420,13 @@ function isEditFieldMeta(value: unknown): value is EditFieldMeta {
 	if (!("collection" in value) || !("id" in value) || !("field" in value)) return false;
 	// After `in` checks, TS narrows to Record<"collection" | "id" | "field", unknown>
 	const { collection, id, field } = value;
-	return typeof collection === "string" && typeof id === "string" && typeof field === "string";
+	const rev = "rev" in value ? value.rev : undefined;
+	return (
+		typeof collection === "string" &&
+		typeof id === "string" &&
+		typeof field === "string" &&
+		(rev === undefined || typeof rev === "string")
+	);
 }
 
 /**
@@ -467,6 +481,7 @@ function tagEditableFields(
 	collection: string,
 	id: string,
 	portableTextFields: ReadonlySet<string> = new Set(),
+	rev?: string,
 ): void {
 	for (const field of portableTextFields) {
 		const value = data[field];
@@ -483,7 +498,7 @@ function tagEditableFields(
 				: typeof first === "object" && first !== null && "_type" in first;
 		if (isPortableText) {
 			Object.defineProperty(value, EMDASH_EDIT, {
-				value: { collection, id, field } satisfies EditFieldMeta,
+				value: { collection, id, field, ...(rev ? { rev } : {}) } satisfies EditFieldMeta,
 				enumerable: false,
 				configurable: true,
 			});
@@ -513,6 +528,13 @@ function entryDatabaseId(entry: { id: string; data?: unknown }): string {
 	return dataStr(d, "id") || entry.id;
 }
 
+/** Read non-enumerable `_rev` stashed by loader during editMode renders. */
+function getEntryRev(entry: { data?: unknown }): string | undefined {
+	const data = entryData(entry);
+	const desc = Object.getOwnPropertyDescriptor(data, ENTRY_REV);
+	return typeof desc?.value === "string" && desc.value ? desc.value : undefined;
+}
+
 /** Extract edit options from entry data for the proxy */
 function entryEditOptions(entry: { data?: unknown }): EditableOptions {
 	const data = entryData(entry);
@@ -520,7 +542,8 @@ function entryEditOptions(entry: { data?: unknown }): EditableOptions {
 	const draftRevisionId = dataStr(data, "draftRevisionId") || undefined;
 	const liveRevisionId = dataStr(data, "liveRevisionId") || undefined;
 	const hasDraft = !!draftRevisionId && draftRevisionId !== liveRevisionId;
-	return { status, hasDraft };
+	const rev = getEntryRev(entry);
+	return { status, hasDraft, ...(rev ? { rev } : {}) };
 }
 
 function stripRevisionMetadata(entry: { data?: unknown }): void {
@@ -534,6 +557,16 @@ function canExposeRevisionMetadata(
 	collection: string,
 ): boolean {
 	const ctx = getRequestContext();
+	if (ctx?.draftSelection !== undefined) {
+		const data = entryData(entry);
+		const dbId = entryDatabaseId(entry);
+		const liveRevisionId = dataStr(data, "liveRevisionId") || null;
+		return matchesIncludedDraftLifecycle(
+			selectedDraftMapForCollection(ctx, collection),
+			dbId,
+			liveRevisionId,
+		);
+	}
 	if (ctx?.editMode) return true;
 	if (ctx?.preview?.collection !== collection) return false;
 	const dbId = entryDatabaseId(entry);
@@ -591,7 +624,8 @@ export async function getEmDashCollection<T extends string, D = InferCollectionD
 	// reason (see its `serveDrafts` branch). The request-scoped cache still
 	// collapses duplicate queries within the render.
 	const ctx = getRequestContext();
-	const serveDrafts = ctx?.editMode === true || ctx?.preview !== undefined;
+	const serveDrafts =
+		ctx?.editMode === true || ctx?.preview !== undefined || ctx?.draftSelection !== undefined;
 
 	const cached = await requestCached(collectionCacheKey(type, bucketed.fetchFilter), () =>
 		serveDrafts
@@ -957,13 +991,14 @@ async function getEmDashCollectionUncached<T extends string, D = InferCollection
 			: filter?.offset !== undefined
 				? { offset: filter.offset }
 				: {};
-	// Same draft access as `getEmDashEntry`: editors see every entry's draft,
-	// a preview token only the draft of the entry it was issued for.
-	const draftRevisions = ctx?.editMode
-		? "all"
-		: ctx?.preview?.collection === type
-			? { id: ctx.preview.id }
-			: undefined;
+	const selection = selectedDraftMapForCollection(ctx, type);
+	const draftRevisions = selection
+		? { selection }
+		: ctx?.editMode
+			? "all"
+			: ctx?.preview?.collection === type
+				? { id: ctx.preview.id }
+				: undefined;
 	const result = await getLiveCollection(COLLECTION_NAME, {
 		type,
 		status: filter?.status,
@@ -993,15 +1028,17 @@ async function getEmDashCollectionUncached<T extends string, D = InferCollection
 		isEditMode && pageEntries.length > 0 ? await getPortableTextFieldSlugs(type) : undefined;
 	const entriesWithEdit = pageEntries.map((entry: ContentEntry<D>) => {
 		const dbId = entryDatabaseId(entry);
+		const rev = isEditMode ? getEntryRev(entry) : undefined;
+		const editOpts = isEditMode ? entryEditOptions(entry) : undefined;
 		if (isEditMode) {
-			tagEditableFields(entryData(entry), type, dbId, portableTextFields);
+			tagEditableFields(entryData(entry), type, dbId, portableTextFields, rev);
 		}
 		if (!canExposeRevisionMetadata(entry, type)) {
 			stripRevisionMetadata(entry);
 		}
 		return {
 			...entry,
-			edit: isEditMode ? createEditable(type, dbId, entryEditOptions(entry)) : createNoop(),
+			edit: editOpts ? createEditable(type, dbId, editOpts) : createNoop(),
 		};
 	});
 
@@ -1101,6 +1138,8 @@ async function attachReferences<D>(
 		serveDrafts: boolean;
 		/** Read before `stripRevisionMetadata` removes it from a public render's data. */
 		draftRevisionId?: string;
+		/** Selective draft inclusions across collections when active. */
+		draftSelection?: DraftSelectionMap;
 	},
 ): Promise<CacheHint> {
 	const data = entryData(entry);
@@ -1114,6 +1153,7 @@ async function attachReferences<D>(
 		locale: dataStr(data, "locale") || null,
 		draftRevisionId: options.draftRevisionId,
 		serveDrafts: options.serveDrafts,
+		draftSelection: options.draftSelection,
 		selection: options.selection,
 	});
 
@@ -1191,13 +1231,15 @@ function wrapReferencedEntry<D = Record<string, unknown>>(
 ): ContentEntry<D> {
 	const isEditMode = getRequestContext()?.editMode ?? false;
 	const dbId = entryDatabaseId(child);
-	if (isEditMode) tagEditableFields(child.data, collection, dbId);
+	const rev = isEditMode ? getEntryRev(child) : undefined;
+	const editOpts = isEditMode ? entryEditOptions(child) : undefined;
+	if (isEditMode) tagEditableFields(child.data, collection, dbId, undefined, rev);
 	if (!canExposeRevisionMetadata(child, collection)) stripRevisionMetadata(child);
 	return {
 		id: child.id,
 		// eslint-disable-next-line typescript/no-unsafe-type-assertion -- row data is shaped by the target collection, which only generated types know
 		data: child.data as D,
-		edit: isEditMode ? createEditable(collection, dbId, entryEditOptions(child)) : createNoop(),
+		edit: editOpts ? createEditable(collection, dbId, editOpts) : createNoop(),
 	};
 }
 
@@ -1214,8 +1256,9 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 	const preview = ctx?.preview;
 	const isEditMode = ctx?.editMode ?? false;
 	const isPreviewMode = !!preview && preview.collection === type;
+	const hasSelection = ctx?.draftSelection !== undefined;
 	// Edit mode implies preview — editors should see draft content
-	const serveDrafts = isPreviewMode || isEditMode;
+	const serveDrafts = isPreviewMode || isEditMode || hasSelection;
 
 	// Resolve locale: explicit option > ALS context > undefined (no filter)
 	const rawLocale = options?.locale ?? ctx?.locale;
@@ -1226,12 +1269,14 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 	/** Wrap a raw Astro entry with edit proxy, tagging editable fields if needed */
 	function wrapEntry(raw: ContentEntry<D>): ContentEntry<D> {
 		const dbId = entryDatabaseId(raw);
+		const rev = isEditMode ? getEntryRev(raw) : undefined;
+		const editOpts = isEditMode ? entryEditOptions(raw) : undefined;
 		if (isEditMode) {
-			tagEditableFields(entryData(raw), type, dbId, portableTextFields);
+			tagEditableFields(entryData(raw), type, dbId, portableTextFields, rev);
 		}
 		return {
 			...raw,
-			edit: isEditMode ? createEditable(type, dbId, entryEditOptions(raw)) : createNoop(),
+			edit: editOpts ? createEditable(type, dbId, editOpts) : createNoop(),
 		};
 	}
 
@@ -1288,6 +1333,7 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 						selection: references,
 						serveDrafts: opts.isPreview,
 						draftRevisionId,
+						draftSelection: ctx?.draftSelection,
 					})
 				: Promise.resolve<CacheHint>({}),
 		]);
@@ -1303,6 +1349,7 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 	}
 
 	if (serveDrafts) {
+		const selection = hasSelection ? selectedDraftMapForCollection(ctx, type) : undefined;
 		// Draft mode: try each locale in the fallback chain
 		for (let i = 0; i < localeChain.length; i++) {
 			const locale = localeChain[i];
@@ -1316,12 +1363,14 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 				type,
 				id,
 				locale,
+				...(hasSelection ? { publishedOnly: true, draftSelection: selection } : {}),
 			});
 
 			// A staged slug can be absent from the content table or still belong
 			// to another row. Prefer the token's draft only when its slug matches.
 			if (
 				isPreviewMode &&
+				!hasSelection &&
 				(!baseEntry || entryDatabaseId(baseEntry) !== preview.id) &&
 				(!baseError || baseError.name === "LiveEntryNotFoundError") &&
 				preview.id !== id
@@ -1362,6 +1411,51 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 				}
 			}
 
+			if (
+				hasSelection &&
+				selection &&
+				selection.size > 0 &&
+				(!baseEntry || baseError?.name === "LiveEntryNotFoundError")
+			) {
+				const matchedId = await findSelectedDraftEntryIdByStagedSlug(type, id, selection, locale);
+				if (matchedId) {
+					const { entry: matchedEntry, error: matchedError } = await getLiveEntry(COLLECTION_NAME, {
+						type,
+						id: matchedId,
+						locale,
+					});
+					const matchedData = matchedEntry ? entryData(matchedEntry) : undefined;
+					const matchedLiveRev = matchedData
+						? dataStr(matchedData, "liveRevisionId") || null
+						: null;
+					const matchedDraftRev = matchedData ? dataStr(matchedData, "draftRevisionId") : undefined;
+					if (
+						!matchedError &&
+						matchedEntry &&
+						matchedDraftRev &&
+						matchesIncludedDraftLifecycle(selection, matchedId, matchedLiveRev)
+					) {
+						const {
+							entry: draftEntry,
+							error: draftError,
+							cacheHint: draftCacheHint,
+						} = await getLiveEntry(COLLECTION_NAME, {
+							type,
+							id: matchedId,
+							revisionId: matchedDraftRev,
+							locale,
+						});
+						if (!draftError && draftEntry && dataStr(entryData(draftEntry), "slug") === id) {
+							return successResult(wrapEntry(draftEntry), {
+								isPreview: true,
+								fallbackLocale,
+								cacheHint: draftCacheHint ?? {},
+							});
+						}
+					}
+				}
+			}
+
 			if (baseError) {
 				// Astro reports a missing entry as an error; try the next locale.
 				if (baseError.name === "LiveEntryNotFoundError") continue;
@@ -1369,6 +1463,22 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 			}
 
 			if (!baseEntry) continue; // Try next locale in chain
+
+			if (hasSelection && selection) {
+				const dbId = entryDatabaseId(baseEntry);
+				const baseData = entryData(baseEntry);
+				const liveRevisionId = dataStr(baseData, "liveRevisionId") || null;
+				if (!matchesIncludedDraftLifecycle(selection, dbId, liveRevisionId)) {
+					if (isVisible(baseEntry)) {
+						return successResult(wrapEntry(baseEntry), {
+							isPreview: false,
+							fallbackLocale,
+							cacheHint: cacheHint ?? {},
+						});
+					}
+					continue;
+				}
+			}
 
 			// Preview tokens are item-scoped: verify the resolved entry matches.
 			// Edit mode (authenticated editors) has collection-wide draft access.
@@ -1393,7 +1503,11 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 			const draftRevisionId = dataStr(baseData, "draftRevisionId") || undefined;
 
 			if (draftRevisionId) {
-				const { entry: draftEntry, error: draftError } = await getLiveEntry(COLLECTION_NAME, {
+				const {
+					entry: draftEntry,
+					error: draftError,
+					cacheHint: draftCacheHint,
+				} = await getLiveEntry(COLLECTION_NAME, {
 					type,
 					id,
 					revisionId: draftRevisionId,
@@ -1404,20 +1518,20 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 					return successResult(wrapEntry(draftEntry), {
 						isPreview: serveDrafts,
 						fallbackLocale,
-						cacheHint: cacheHint ?? {},
+						cacheHint: draftCacheHint ?? cacheHint ?? {},
 					});
 				}
 			}
 
 			return successResult(wrapEntry(baseEntry), {
-				isPreview: serveDrafts,
+				isPreview: hasSelection ? !isVisible(baseEntry) : serveDrafts,
 				fallbackLocale,
 				cacheHint: cacheHint ?? {},
 			});
 		}
 
 		// No entry found in any locale
-		return { entry: null, isPreview: serveDrafts, cacheHint: missCacheHint };
+		return { entry: null, isPreview: hasSelection ? false : serveDrafts, cacheHint: missCacheHint };
 	}
 
 	// Normal mode: try each locale in the fallback chain, only return published
@@ -1551,19 +1665,32 @@ export async function getEmDashReferences<D = Record<string, unknown>>(
 		const { resolveReferencePages } = await import("./references/resolve.js");
 
 		const db = await getDb();
+		const repo = new ContentRepository(db);
 		const addressed = splitLocalePrefixedId(id, locale);
-		const entry = await new ContentRepository(db).findByIdOrSlug(
-			type,
-			addressed.id,
-			addressed.locale,
-		);
+		const hasSelection = ctx?.draftSelection !== undefined;
+		const selection = hasSelection ? selectedDraftMapForCollection(ctx, type) : undefined;
+		let entry = await repo.findByIdOrSlug(type, addressed.id, addressed.locale);
+		if (!entry && selection && selection.size > 0) {
+			const matchedId = await findSelectedDraftEntryIdByStagedSlug(
+				type,
+				addressed.id,
+				selection,
+				addressed.locale,
+			);
+			if (matchedId) {
+				entry = await repo.findById(type, matchedId);
+			}
+		}
 		if (!entry?.translationGroup) return { entries: [] };
 
 		// Preview tokens are entry-scoped, so a token minted for another entry
-		// gives no draft access here; edit mode is collection-wide.
+		// gives no draft access here; edit mode is collection-wide unless
+		// selective draft mode constrains the snapshot.
 		const previewMatches =
 			!!preview && preview.collection === type && (preview.id === entry.id || preview.id === id);
-		const serveDrafts = isEditMode || previewMatches;
+		const serveDrafts = hasSelection
+			? matchesIncludedDraftLifecycle(selection, entry.id, entry.liveRevisionId ?? null)
+			: isEditMode || previewMatches;
 		// Anchoring on an entry the caller may not see would let its links be
 		// probed. An unpublished anchor is simply empty, as a missing one is.
 		if (!serveDrafts && entry.status !== "published") return { entries: [] };
@@ -1577,8 +1704,9 @@ export async function getEmDashReferences<D = Record<string, unknown>>(
 			collection: type,
 			entryGroup: entry.translationGroup,
 			locale: entry.locale,
-			draftRevisionId: entry.draftRevisionId ?? undefined,
+			draftRevisionId: serveDrafts ? (entry.draftRevisionId ?? undefined) : undefined,
 			serveDrafts,
+			draftSelection: ctx?.draftSelection,
 			selection: { [field]: query },
 		});
 

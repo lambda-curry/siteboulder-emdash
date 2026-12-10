@@ -13,10 +13,13 @@ export interface Props {
 	collection: string;
 	entryId: string;
 	field: string;
+	rev?: string;
+	disableEditorialComments?: boolean;
+	managedHost?: boolean;
 	tablePlaceholder?: string;
 }
 
-const { value, collection, entryId, field, tablePlaceholder } = Astro.props;
+const { value, collection, entryId, field, rev, disableEditorialComments, managedHost, tablePlaceholder } = Astro.props;
 ---
 
 <InlinePortableTextEditor
@@ -25,5 +28,8 @@ const { value, collection, entryId, field, tablePlaceholder } = Astro.props;
 	collection={collection}
 	entryId={entryId}
 	field={field}
+	rev={rev}
+	disableEditorialComments={disableEditorialComments}
+	managedHost={managedHost}
 	tablePlaceholder={tablePlaceholder}
 />
