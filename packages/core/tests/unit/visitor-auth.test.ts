@@ -949,5 +949,93 @@ describe("visitor auth core invariants", () => {
 		expect(await adapter.getCredentialById("cred-race-loser")).toBeNull();
 		expect(await adapter.countCredentialsByUserId(raceWinner.id)).toBe(1);
 		expect(await isEligibleVisitorUser(adapter, raceWinner, db)).toBe(true);
+
+		// --- 6. Interleaved insert-vs-takeover gap: pause Attempt A right BEFORE its
+		// credential INSERT while Attempt B takes over and finishes stale-credential
+		// cleanup (but has NOT yet inserted its own passkey). Attempt A's attempt-guarded
+		// INSERT ... SELECT must insert 0 rows and fail closed so Attempt B finalizes
+		// with ONLY Attempt B's passkey attached. ---
+		let gapToken = "";
+		await requestSignup(
+			{
+				baseUrl: "https://community.siteboulder.com",
+				siteName: "Community",
+				allowWildcard: true,
+				maxRole: Role.SUBSCRIBER,
+				delayWhenUnsent: false,
+				sendStructuredEmail: async (payload) => {
+					gapToken = payload.token;
+				},
+			},
+			adapter,
+			"insert-gap@example.com",
+		);
+		await expect(
+			completeVisitorEnrollment({
+				db,
+				adapter,
+				token: gapToken,
+				tokenType: "email_verify",
+				name: "Gap Seed",
+				verified: { ...verifiedCred, credentialId: "cred-gap-seed" },
+				persistPasskey: async () => {
+					throw new Error("seed failure");
+				},
+				deletePendingUser: failingDeletePending,
+			}),
+		).rejects.toThrow("seed failure");
+
+		let releaseWinner!: () => void;
+		const winnerHold = new Promise<void>((resolve) => {
+			releaseWinner = resolve;
+		});
+		let winnerReady!: () => void;
+		const winnerAtInsert = new Promise<void>((resolve) => {
+			winnerReady = resolve;
+		});
+
+		let winnerPromise!: Promise<Awaited<ReturnType<typeof completeVisitorEnrollment>>>;
+		await expect(
+			completeVisitorEnrollment({
+				db,
+				adapter,
+				token: gapToken,
+				tokenType: "email_verify",
+				name: "Gap Loser",
+				verified: { ...verifiedCred, credentialId: "cred-gap-loser" },
+				beforePersistPasskey: async () => {
+					// Attempt A has passed resume UPDATE + stale-credential DELETE and is
+					// about to INSERT its passkey. Start Attempt B and wait until Attempt B
+					// has taken over users.data and completed stale-credential cleanup,
+					// still holding Attempt B BEFORE inserting cred-gap-winner.
+					winnerPromise = completeVisitorEnrollment({
+						db,
+						adapter,
+						token: gapToken,
+						tokenType: "email_verify",
+						name: "Gap Winner",
+						verified: { ...verifiedCred, credentialId: "cred-gap-winner" },
+						beforePersistPasskey: async () => {
+							winnerReady();
+							await winnerHold;
+						},
+					});
+					await winnerAtInsert;
+				},
+			}),
+		).rejects.toThrow(/Invalid or expired/);
+
+		// Attempt A inserted 0 rows; cred-gap-loser must not exist before or after B finishes
+		expect(await adapter.getCredentialById("cred-gap-loser")).toBeNull();
+		releaseWinner();
+		const gapWinner = await winnerPromise;
+
+		const winnerCred = await adapter.getCredentialById("cred-gap-winner");
+		expect(winnerCred).not.toBeNull();
+		expect([...winnerCred!.publicKey]).toEqual([1, 2, 3, 4]);
+		expect(winnerCred!.algorithm).toBe(-7);
+		expect(await adapter.getCredentialById("cred-gap-loser")).toBeNull();
+		expect(await adapter.countCredentialsByUserId(gapWinner.id)).toBe(1);
+		expect(await isEligibleVisitorUser(adapter, gapWinner, db)).toBe(true);
 	});
 });

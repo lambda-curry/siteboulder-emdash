@@ -21,12 +21,8 @@ import {
 	type AuthAdapter,
 	type User,
 } from "@emdash-cms/auth";
-import {
-	defineChallengeContext,
-	registerPasskey,
-	type VerifiedRegistration,
-} from "@emdash-cms/auth/passkey";
-import type { Kysely } from "kysely";
+import { defineChallengeContext, type VerifiedRegistration } from "@emdash-cms/auth/passkey";
+import { sql, type Kysely } from "kysely";
 import { ulid } from "ulidx";
 import type { z } from "zod";
 
@@ -295,6 +291,67 @@ export async function cleanupStalePendingVisitorUser(
 	}
 }
 
+async function insertPasskeyForPendingAttempt(
+	db: Kysely<Database>,
+	userId: string,
+	verified: VerifiedRegistration,
+	name: string,
+	expectedPendingData: string,
+): Promise<boolean> {
+	const now = new Date().toISOString();
+	const inserted = await db
+		.insertInto("credentials")
+		.columns([
+			"id",
+			"user_id",
+			"public_key",
+			"algorithm",
+			"counter",
+			"device_type",
+			"backed_up",
+			"transports",
+			"name",
+			"created_at",
+			"last_used_at",
+		])
+		.expression((eb) =>
+			eb
+				.selectFrom("users")
+				.select([
+					sql<string>`${verified.credentialId}`.as("id"),
+					sql<string>`${userId}`.as("user_id"),
+					sql<Uint8Array>`${verified.publicKey}`.as("public_key"),
+					sql<number>`${verified.algorithm}`.as("algorithm"),
+					sql<number>`${verified.counter}`.as("counter"),
+					sql<string>`${verified.deviceType}`.as("device_type"),
+					sql<number>`${verified.backedUp ? 1 : 0}`.as("backed_up"),
+					sql<string | null>`${
+						verified.transports.length > 0 ? JSON.stringify(verified.transports) : null
+					}`.as("transports"),
+					sql<string | null>`${name}`.as("name"),
+					sql<string>`${now}`.as("created_at"),
+					sql<string>`${now}`.as("last_used_at"),
+				])
+				.where("users.id", "=", userId)
+				.where("users.role", "=", Role.SUBSCRIBER)
+				.where("users.disabled", "=", 0)
+				.where("users.data", "=", expectedPendingData)
+				.where(({ not, exists, selectFrom }) =>
+					not(
+						exists(
+							selectFrom("auth_tokens")
+								.select("hash")
+								.where("auth_tokens.user_id", "=", userId)
+								.where("auth_tokens.type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE),
+						),
+					),
+				),
+		)
+		.returning(["id"])
+		.executeTakeFirst();
+	return inserted !== undefined;
+}
+
 /**
  * Complete visitor signup or invite enrollment resiliently on backends without
  * multi-statement SQL transactions (including Cloudflare D1):
@@ -322,6 +379,7 @@ export async function completeVisitorEnrollment(params: {
 		verified: VerifiedRegistration,
 		name: string,
 	) => Promise<unknown>;
+	beforePersistPasskey?: () => Promise<void>;
 	deletePendingUser?: (userId: string, expectedData: string) => Promise<void>;
 	deleteUncommittedCredential?: (
 		userId: string,
@@ -337,7 +395,6 @@ export async function completeVisitorEnrollment(params: {
 	clearPendingMarker?: (userId: string, tokenHash: string) => Promise<void>;
 }): Promise<User> {
 	const { db, adapter, token, tokenType, name, verified } = params;
-	const savePasskey = params.persistPasskey ?? registerPasskey;
 	const deletePending =
 		params.deletePendingUser ??
 		((userId: string, expectedData: string) =>
@@ -558,7 +615,10 @@ export async function completeVisitorEnrollment(params: {
 	let savedPasskeyThisAttempt = false;
 	try {
 		const existingCred = await adapter.getCredentialById(verified.credentialId);
-		if (!existingCred || existingCred.userId !== user.id) {
+		if (existingCred && existingCred.userId !== user.id) {
+			throw new Error("Credential already registered");
+		}
+		if (!existingCred) {
 			if (!createdFresh) {
 				await db
 					.deleteFrom("credentials")
@@ -582,21 +642,29 @@ export async function completeVisitorEnrollment(params: {
 						),
 					)
 					.execute();
-				const stillPendingAttempt = await db
-					.selectFrom("users")
-					.select("id")
-					.where("id", "=", user.id)
-					.where("data", "=", pendingDataJson)
-					.executeTakeFirst();
-				if (!stillPendingAttempt) {
+			}
+			if (params.beforePersistPasskey) {
+				await params.beforePersistPasskey();
+			}
+			if (params.persistPasskey) {
+				await params.persistPasskey(adapter, user.id, verified, "Initial passkey");
+				savedPasskeyThisAttempt = true;
+			} else {
+				const inserted = await insertPasskeyForPendingAttempt(
+					db,
+					user.id,
+					verified,
+					"Initial passkey",
+					pendingDataJson,
+				);
+				if (!inserted) {
 					if (tokenType === "email_verify") {
 						throw new SignupError("invalid_token", "Invalid or expired verification");
 					}
 					throw new InviteError("invalid_token", "Invalid or expired invite");
 				}
+				savedPasskeyThisAttempt = true;
 			}
-			await savePasskey(adapter, user.id, verified, "Initial passkey");
-			savedPasskeyThisAttempt = true;
 		}
 	} catch (credError) {
 		if (createdFresh) {
