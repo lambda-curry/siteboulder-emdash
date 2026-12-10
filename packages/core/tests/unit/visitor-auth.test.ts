@@ -14,7 +14,16 @@ import {
 } from "@emdash-cms/auth";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
 import type { APIContext, AstroConfig, AstroCookies } from "astro";
-import type { Kysely } from "kysely";
+import {
+	Kysely,
+	PostgresAdapter,
+	PostgresIntrospector,
+	PostgresQueryCompiler,
+	type CompiledQuery,
+	type DatabaseConnection,
+	type Driver,
+	type QueryResult,
+} from "kysely";
 import { build as viteBuild } from "vite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -1037,5 +1046,168 @@ describe("visitor auth core invariants", () => {
 		expect(await adapter.getCredentialById("cred-gap-loser")).toBeNull();
 		expect(await adapter.countCredentialsByUserId(gapWinner.id)).toBe(1);
 		expect(await isEligibleVisitorUser(adapter, gapWinner, db)).toBe(true);
+	});
+
+	it("serializes pending-enrollment credential insert on PostgreSQL with SELECT ... FOR UPDATE", async () => {
+		const runPostgresScenario = async (simulateConcurrentTakeover: boolean) => {
+			const queries: string[] = [];
+			let pendingUserData: string | null = null;
+			let pendingUserId = "";
+			let forUpdateCalls = 0;
+
+			const connection: DatabaseConnection = {
+				async executeQuery<R>(compiledQuery: CompiledQuery): Promise<QueryResult<R>> {
+					const text = compiledQuery.sql;
+					queries.push(text);
+
+					if (text.startsWith('insert into "users"')) {
+						pendingUserId = String(compiledQuery.parameters[0]);
+						pendingUserData = String(compiledQuery.parameters[6]);
+						return { rows: [] };
+					}
+					if (text.includes('from "users"') && text.includes("for update")) {
+						forUpdateCalls += 1;
+						const lockedData =
+							simulateConcurrentTakeover && forUpdateCalls === 1
+								? JSON.stringify({
+										_sbo_pending_visitor_enrollment: "other-token",
+										_sbo_pending_visitor_attempt: "attempt-b",
+									})
+								: pendingUserData;
+						return {
+							rows: [
+								{
+									id: pendingUserId,
+									role: Role.SUBSCRIBER,
+									disabled: 0,
+									data: lockedData,
+								} as R,
+							],
+						};
+					}
+					if (text.startsWith('update "auth_tokens"')) {
+						return { rows: [{ hash: "token-hash" } as R] };
+					}
+					if (text.startsWith('update "users"')) {
+						return { rows: [{ id: pendingUserId } as R] };
+					}
+					return { rows: [] };
+				},
+				async *streamQuery<R>(): AsyncIterableIterator<QueryResult<R>> {
+					// Not used in this test
+				},
+			};
+
+			const driver: Driver = {
+				async init() {},
+				async acquireConnection() {
+					return connection;
+				},
+				async beginTransaction() {
+					queries.push("BEGIN");
+				},
+				async commitTransaction() {
+					queries.push("COMMIT");
+				},
+				async rollbackTransaction() {
+					queries.push("ROLLBACK");
+				},
+				async releaseConnection() {},
+				async destroy() {},
+			};
+
+			const pgDb = new Kysely<Database>({
+				dialect: {
+					createAdapter: () => new PostgresAdapter(),
+					createDriver: () => driver,
+					createIntrospector: (instance) => new PostgresIntrospector(instance),
+					createQueryCompiler: () => new PostgresQueryCompiler(),
+				},
+			});
+
+			const fakeAdapter = {
+				getToken: async () => ({
+					hash: "token-hash",
+					userId: null,
+					email: "pg-visitor@example.com",
+					type: "email_verify" as const,
+					role: Role.SUBSCRIBER,
+					invitedBy: null,
+					expiresAt: new Date(Date.now() + 60_000),
+					createdAt: new Date(),
+				}),
+				getAllowedDomain: async (domain: string) =>
+					domain === "*"
+						? {
+								id: "dom-1",
+								domain: "*",
+								defaultRole: Role.SUBSCRIBER,
+								enabled: true,
+								createdAt: new Date(),
+							}
+						: null,
+				getUserByEmail: async () => null,
+				getCredentialById: async () => null,
+				getOAuthAccountsByUserId: async () => [],
+				countCredentialsByUserId: async () => 0,
+			} as unknown as ReturnType<typeof createKyselyAdapter>;
+
+			const verified = {
+				credentialId: "cred-pg-1",
+				publicKey: new Uint8Array([1, 2, 3, 4]),
+				algorithm: -7,
+				counter: 0,
+				deviceType: "multiDevice" as const,
+				backedUp: true,
+				transports: ["internal"],
+			};
+
+			try {
+				if (simulateConcurrentTakeover) {
+					await expect(
+						completeVisitorEnrollment({
+							db: pgDb,
+							adapter: fakeAdapter,
+							token: "raw-pg-token",
+							tokenType: "email_verify",
+							name: "PG Member",
+							verified,
+						}),
+					).rejects.toThrow(/Invalid or expired/);
+				} else {
+					const user = await completeVisitorEnrollment({
+						db: pgDb,
+						adapter: fakeAdapter,
+						token: "raw-pg-token",
+						tokenType: "email_verify",
+						name: "PG Member",
+						verified,
+					});
+					expect(user.email).toBe("pg-visitor@example.com");
+				}
+			} finally {
+				await pgDb.destroy();
+			}
+
+			return queries;
+		};
+
+		// Happy path: FOR UPDATE inside transaction precedes credential INSERT
+		const okQueries = await runPostgresScenario(false);
+		const lockIdx = okQueries.findIndex(
+			(q) => q.includes('from "users"') && q.includes("for update"),
+		);
+		const insertCredIdx = okQueries.findIndex((q) => q.startsWith('insert into "credentials"'));
+		expect(lockIdx).toBeGreaterThan(0);
+		expect(okQueries[lockIdx - 1]).toBe("BEGIN");
+		expect(insertCredIdx).toBeGreaterThan(lockIdx);
+		expect(okQueries.some((q) => q === "COMMIT")).toBe(true);
+
+		// Concurrent takeover observed under FOR UPDATE: credential INSERT is skipped completely
+		const takeoverQueries = await runPostgresScenario(true);
+		expect(
+			takeoverQueries.some((q) => q.includes('from "users"') && q.includes("for update")),
+		).toBe(true);
+		expect(takeoverQueries.some((q) => q.startsWith('insert into "credentials"'))).toBe(false);
 	});
 });
