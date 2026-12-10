@@ -764,8 +764,9 @@ export interface EmDashConfig {
 
 	/**
 	 * Optional managed visitor-authentication seam coexisting with external
-	 * subject-mode CMS SSO. JSON-serializable descriptor pointing to a static
-	 * runtime module imported via `virtual:emdash/visitor-auth`.
+	 * subject-mode CMS SSO (not authored by the user). JSON-serializable
+	 * descriptor pointing to a static runtime module imported via
+	 * `virtual:emdash/visitor-auth`.
 	 */
 	visitorAuth?: VisitorAuthConfig;
 }
