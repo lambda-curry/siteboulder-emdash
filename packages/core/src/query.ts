@@ -1720,7 +1720,15 @@ export async function getEmDashReferences<D = Record<string, unknown>>(
 			selection &&
 			matchesIncludedDraftLifecycle(selection, entry.id, entry.liveRevisionId ?? null),
 		);
-		if (selection && selection.size > 0 && (!entry || !entrySelected)) {
+		let selectedDraftMovedAway = false;
+		if (entry && entrySelected && entry.id !== addressed.id && entry.draftRevisionId) {
+			const { RevisionRepository } = await import("./database/repositories/revision.js");
+			const draftRev = await new RevisionRepository(db).findById(entry.draftRevisionId);
+			const stagedSlug =
+				typeof draftRev?.data._slug === "string" ? draftRev.data._slug : entry.slug;
+			selectedDraftMovedAway = stagedSlug !== addressed.id;
+		}
+		if (selection && selection.size > 0 && (!entry || !entrySelected || selectedDraftMovedAway)) {
 			const matchedId = await findSelectedDraftEntryIdByStagedSlug(
 				type,
 				addressed.id,

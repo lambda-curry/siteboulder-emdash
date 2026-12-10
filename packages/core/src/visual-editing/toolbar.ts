@@ -1229,7 +1229,7 @@ export function renderToolbar(config: ToolbarConfig): string {
     var focusText = readText();
     var hadFailedSave = element.hasAttribute("data-emdash-save-failed");
     var hasStoredBaseline = element.hasAttribute("data-emdash-original-text");
-    var originalText = (hadFailedSave || hasStoredBaseline) && hasStoredBaseline
+    var originalText = hasStoredBaseline
       ? element.getAttribute("data-emdash-original-text")
       : focusText;
     var escaped = false;

@@ -587,9 +587,20 @@ describe("selective draftSelection rendering", () => {
 		const selectedB2 = await publishedWithDraft("slug-b2", "Live B2", "Moved B2", "slug-b2-moved");
 		const selectedB3 = await publishedWithDraft("slug-b3", "Live B3", "Stayed B3", "slug-b3");
 
-		await new RelationRepository(ctx.db).addReference(
+		const relationRepo = new RelationRepository(ctx.db);
+		await relationRepo.addReference(
 			"related_posts",
 			selectedA.item.translationGroup!,
+			unselectedB.item.translationGroup!,
+		);
+		await relationRepo.addReference(
+			"related_posts",
+			selectedA2.item.translationGroup!,
+			selectedB3.item.translationGroup!,
+		);
+		await relationRepo.addReference(
+			"related_posts",
+			selectedB2.item.translationGroup!,
 			unselectedB.item.translationGroup!,
 		);
 
@@ -620,6 +631,7 @@ describe("selective draftSelection rendering", () => {
 			bySlugB: await getEmDashEntry("post", "slug-b"),
 			refsBySlugB: await getEmDashReferences("post", "slug-b", "related_posts"),
 			bySlugB2: await getEmDashEntry("post", "slug-b2"),
+			refsBySlugB2: await getEmDashReferences("post", "slug-b2", "related_posts"),
 			bySlugB3: await getEmDashEntry("post", "slug-b3"),
 		}));
 
@@ -633,6 +645,9 @@ describe("selective draftSelection rendering", () => {
 			title: "Draft A2 at B2",
 		});
 		expect(res.bySlugB2.isPreview).toBe(true);
+		expect(
+			res.refsBySlugB2.entries.map((e) => (e.data as { id?: string; title?: string }).title),
+		).toEqual(["Stayed B3"]);
 		expect(res.bySlugB3.entry?.data).toMatchObject({ id: selectedB3.item.id, title: "Stayed B3" });
 	});
 
