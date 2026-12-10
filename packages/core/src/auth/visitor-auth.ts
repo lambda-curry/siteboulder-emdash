@@ -200,7 +200,7 @@ export async function isEligibleVisitorUser(
 				adapter.countCredentialsByUserId(user.id),
 				hasConsumedEnrollmentReceipt(db, user.id, pendingHash),
 			]);
-			if (credCount === 0 || !consumedReceipt) return false;
+			if (Number(credCount) === 0 || !consumedReceipt) return false;
 		}
 	}
 	const linkedAccounts = await adapter.getOAuthAccountsByUserId(user.id);
@@ -239,15 +239,18 @@ async function withLockedPendingUserOnPostgres<T>(
 		lockedUser: { id: string; role: number; disabled: number; data: string | null } | undefined,
 	) => Promise<T>,
 ): Promise<T> {
-	return db.transaction().execute(async (trx) => {
-		const lockedUser = await trx
-			.selectFrom("users")
-			.select(["id", "role", "disabled", "data"])
-			.where("id", "=", userId)
-			.forUpdate()
-			.executeTakeFirst();
-		return run(trx, lockedUser);
-	});
+	return db
+		.transaction()
+		.setIsolationLevel("read committed")
+		.execute(async (trx) => {
+			const lockedUser = await trx
+				.selectFrom("users")
+				.select(["id", "role", "disabled", "data"])
+				.where("id", "=", userId)
+				.forUpdate()
+				.executeTakeFirst();
+			return run(trx, lockedUser);
+		});
 }
 
 async function hasAnyConsumedReceiptForUser(
