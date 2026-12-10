@@ -9,7 +9,7 @@ import type { APIRoute } from "astro";
 
 export const prerender = false;
 
-import { completeSignup, hashToken, Role, SignupError } from "@emdash-cms/auth";
+import { completeSignup, hashToken, SignupError } from "@emdash-cms/auth";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
 import { verifyRegistrationResponse, registerPasskey } from "@emdash-cms/auth/passkey";
 // @ts-ignore - virtual module
@@ -31,6 +31,7 @@ import { createChallengeStore } from "#auth/challenge-store.js";
 import { getPasskeyConfig, getVisitorPasskeyConfig } from "#auth/passkey-config.js";
 import { startUserSession } from "#auth/start-user-session.js";
 import {
+	completeVisitorEnrollment,
 	isVisitorAuthActive,
 	isVisitorAuthConfigured,
 	parseAuthBody,
@@ -108,26 +109,21 @@ export const POST: APIRoute = async (context) => {
 			);
 		}
 
-		// Complete the signup - rechecks policy and clamps role under visitorAuth
-		const user = await completeSignup(
-			adapter,
-			body.token,
-			{ name: body.name },
-			visitorAuth
-				? { allowWildcard: true, maxRole: Role.SUBSCRIBER, recheckPolicy: true }
-				: undefined,
-		);
-
-		// Register the passkey for the new user. If credential persistence fails
-		// after account creation, clean up the passkey-less user so the visitor
-		// can restart signup instead of getting stuck on USER_EXISTS.
-		try {
+		// Under visitorAuth, use resilient pending-enrollment flow so passkey write
+		// or cleanup failures never spend the token or leave an unrecoverable USER_EXISTS row.
+		let user;
+		if (visitorAuth) {
+			user = await completeVisitorEnrollment({
+				db: emdash.db,
+				adapter,
+				token: body.token,
+				tokenType: "email_verify",
+				name: body.name,
+				verified,
+			});
+		} else {
+			user = await completeSignup(adapter, body.token, { name: body.name });
 			await registerPasskey(adapter, user.id, verified, "Initial passkey");
-		} catch (credError) {
-			if (visitorAuth) {
-				await adapter.deleteUser(user.id).catch(() => {});
-			}
-			throw credError;
 		}
 
 		if (visitorAuth) {

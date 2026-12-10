@@ -26,6 +26,7 @@ import { getSiteBaseUrl } from "#api/site-url.js";
 import { checkRateLimit, checkRateLimitWithFallback, getClientNetwork } from "#auth/rate-limit.js";
 import { getTrustedProxyHeaders } from "#auth/trusted-proxy.js";
 import {
+	cleanupStalePendingVisitorUser,
 	getAuthoritativeClientIpHeaders,
 	isVisitorAuthActive,
 	isVisitorAuthConfigured,
@@ -134,19 +135,25 @@ export const POST: APIRoute = async ({ request, locals }) => {
 					delayWhenUnsent: !deferred,
 				};
 		const email = body.email.toLowerCase().trim();
+		const runSignup = async () => {
+			if (visitorAuth) {
+				await cleanupStalePendingVisitorUser(emdash.db, adapter, email);
+			}
+			await requestSignup(config, adapter, email);
+		};
 		if (deferred) {
 			after(async () => {
 				try {
 					// Yield a macrotask: a synchronous driver (SQLite) would otherwise
 					// run the lookup before the response is written.
 					await new Promise((resolve) => setTimeout(resolve, 0));
-					await requestSignup(config, adapter, email);
+					await runSignup();
 				} catch (error) {
 					console.error("Signup request error:", error);
 				}
 			});
 		} else {
-			await requestSignup(config, adapter, email);
+			await runSignup();
 		}
 
 		// Always return success to prevent email enumeration

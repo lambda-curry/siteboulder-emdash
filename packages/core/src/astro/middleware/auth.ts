@@ -486,7 +486,7 @@ async function resolveVisitorSessionUser(
 
 	const adapter = createKyselyAdapter(emdash.db);
 	const user = await adapter.getUserById(userId);
-	if (!(await isEligibleVisitorUser(adapter, user))) {
+	if (!(await isEligibleVisitorUser(adapter, user, emdash.db))) {
 		return null;
 	}
 	return user;

@@ -10,13 +10,30 @@
  *   module backed by a private per-request AsyncLocalStorage context.
  */
 
-import { Role, type AuthAdapter, type User } from "@emdash-cms/auth";
-import { defineChallengeContext } from "@emdash-cms/auth/passkey";
+import {
+	canSignup,
+	hashToken,
+	InviteError,
+	Role,
+	SignupError,
+	validateInvite,
+	validateSignupToken,
+	type AuthAdapter,
+	type User,
+} from "@emdash-cms/auth";
+import {
+	defineChallengeContext,
+	registerPasskey,
+	type VerifiedRegistration,
+} from "@emdash-cms/auth/passkey";
+import type { Kysely } from "kysely";
+import { ulid } from "ulidx";
 import type { z } from "zod";
 
 import { apiError } from "../api/error.js";
 import { parseBody, validate } from "../api/parse.js";
 import type { EmDashConfig } from "../astro/integration/runtime.js";
+import type { Database } from "../database/types.js";
 
 export type VisitorAuthEmailKind = "signup" | "magic_link" | "recovery" | "invite";
 
@@ -122,20 +139,275 @@ export function getAuthoritativeClientIpHeaders(config: EmDashConfig | null | un
 	return header ? [header] : [];
 }
 
+const PENDING_VISITOR_ENROLLMENT_KEY = "_sbo_pending_visitor_enrollment";
+
+function parseUserData(raw: string | null | undefined): Record<string, unknown> | null {
+	if (!raw) return null;
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		return isPlainRecord(parsed) ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+function getPendingEnrollmentHash(raw: string | null | undefined): string | null {
+	const data = parseUserData(raw);
+	const value = data?.[PENDING_VISITOR_ENROLLMENT_KEY];
+	return typeof value === "string" && value.length > 0 ? value : null;
+}
+
 /**
  * Verify that `user` is eligible for local visitor authentication/session resolution:
  * - exists and is not disabled
  * - role is strictly Role.SUBSCRIBER (10)
  * - has no `external:*` linked account in `oauth_accounts`
+ * - does not carry an incomplete pending-enrollment marker in `users.data`
  */
 export async function isEligibleVisitorUser(
 	adapter: Pick<AuthAdapter, "getOAuthAccountsByUserId">,
 	user: User | null | undefined,
+	db?: Kysely<Database>,
 ): Promise<boolean> {
 	if (!user || user.disabled) return false;
 	if (user.role !== Role.SUBSCRIBER) return false;
+	if (db) {
+		const row = await db
+			.selectFrom("users")
+			.select("data")
+			.where("id", "=", user.id)
+			.executeTakeFirst();
+		if (getPendingEnrollmentHash(row?.data) !== null) return false;
+	}
 	const linkedAccounts = await adapter.getOAuthAccountsByUserId(user.id);
 	return !linkedAccounts.some((account) => account.provider.startsWith("external:"));
+}
+
+async function isIncompletePendingVisitorRow(
+	adapter: Pick<AuthAdapter, "countCredentialsByUserId" | "getOAuthAccountsByUserId">,
+	row: { id: string; role: number; disabled: number; data: string | null },
+): Promise<boolean> {
+	if (row.role !== Role.SUBSCRIBER || row.disabled !== 0) return false;
+	if (getPendingEnrollmentHash(row.data) === null) return false;
+	const [credCount, linkedAccounts] = await Promise.all([
+		adapter.countCredentialsByUserId(row.id),
+		adapter.getOAuthAccountsByUserId(row.id),
+	]);
+	return credCount === 0 && !linkedAccounts.some((a) => a.provider.startsWith("external:"));
+}
+
+/**
+ * Remove a stale incomplete visitor user row (left behind only if both passkey
+ * persistence and its compensating delete failed on a prior attempt) so a fresh
+ * signup request or admin invite for that email is never blocked by USER_EXISTS.
+ */
+export async function cleanupStalePendingVisitorUser(
+	db: Kysely<Database>,
+	adapter: Pick<
+		AuthAdapter,
+		"countCredentialsByUserId" | "getOAuthAccountsByUserId" | "deleteUser"
+	>,
+	email: string,
+): Promise<void> {
+	const normalized = email.toLowerCase().trim();
+	const row = await db
+		.selectFrom("users")
+		.select(["id", "role", "disabled", "data"])
+		.where("email", "=", normalized)
+		.executeTakeFirst();
+	if (!row) return;
+	if (await isIncompletePendingVisitorRow(adapter, row)) {
+		await adapter.deleteUser(row.id);
+	}
+}
+
+/**
+ * Complete visitor signup or invite enrollment resiliently on backends without
+ * multi-statement SQL transactions (including Cloudflare D1):
+ * 1. Validates the token (and rechecks signup policy) WITHOUT consuming it yet.
+ * 2. Inserts the Subscriber user tagged with `_sbo_pending_visitor_enrollment`
+ *    in a single INSERT (or resumes an existing incomplete pending row with 0
+ *    credentials if a prior attempt failed mid-write and could not be deleted).
+ * 3. Persists the passkey credential; on failure, best-effort deletes the
+ *    pending user while leaving the token unspent so either retry or a fresh
+ *    signup/invite succeeds cleanly.
+ * 4. Atomically consumes the single-use token; if another concurrent request
+ *    won the token, removes ONLY this request's credential and fails closed.
+ * 5. Clears the pending marker to finalize the account.
+ */
+export async function completeVisitorEnrollment(params: {
+	db: Kysely<Database>;
+	adapter: AuthAdapter;
+	token: string;
+	tokenType: "email_verify" | "invite";
+	name?: string;
+	verified: VerifiedRegistration;
+	persistPasskey?: (
+		adapter: AuthAdapter,
+		userId: string,
+		verified: VerifiedRegistration,
+		name: string,
+	) => Promise<unknown>;
+}): Promise<User> {
+	const { db, adapter, token, tokenType, name, verified } = params;
+	const savePasskey = params.persistPasskey ?? registerPasskey;
+	const tokenHash = hashToken(token);
+
+	const validated =
+		tokenType === "email_verify"
+			? await validateSignupToken(adapter, token)
+			: await validateInvite(adapter, token);
+
+	if (tokenType === "email_verify") {
+		const allowed = await canSignup(adapter, validated.email, {
+			allowWildcard: true,
+			maxRole: Role.SUBSCRIBER,
+		});
+		if (!allowed) {
+			throw new SignupError(
+				"domain_not_allowed",
+				"Self-signup is no longer enabled for this email",
+			);
+		}
+	}
+
+	const normalizedEmail = validated.email.toLowerCase().trim();
+	const trimmedName = name?.trim() ? name.trim() : null;
+	const existingRow = await db
+		.selectFrom("users")
+		.select([
+			"id",
+			"email",
+			"name",
+			"avatar_url",
+			"role",
+			"email_verified",
+			"disabled",
+			"data",
+			"created_at",
+			"updated_at",
+		])
+		.where("email", "=", normalizedEmail)
+		.executeTakeFirst();
+
+	let user: User;
+	let createdFresh = false;
+	if (existingRow) {
+		if (!(await isIncompletePendingVisitorRow(adapter, existingRow))) {
+			if (tokenType === "email_verify") {
+				throw new SignupError("user_exists", "An account with this email already exists");
+			}
+			throw new InviteError("user_exists", "A user with this email already exists");
+		}
+		// Resume interrupted pending enrollment (either same token retry or replacement token).
+		const nowIso = new Date().toISOString();
+		const updatedData = JSON.stringify({
+			...parseUserData(existingRow.data),
+			[PENDING_VISITOR_ENROLLMENT_KEY]: tokenHash,
+		});
+		await db
+			.updateTable("users")
+			.set({
+				name: trimmedName ?? existingRow.name,
+				data: updatedData,
+				updated_at: nowIso,
+			})
+			.where("id", "=", existingRow.id)
+			.execute();
+		user = {
+			id: existingRow.id,
+			email: existingRow.email,
+			name: trimmedName ?? existingRow.name,
+			avatarUrl: existingRow.avatar_url,
+			role: Role.SUBSCRIBER,
+			emailVerified: true,
+			data: null,
+			disabled: false,
+			createdAt: new Date(existingRow.created_at),
+			updatedAt: new Date(nowIso),
+		};
+	} else {
+		const id = ulid();
+		const nowIso = new Date().toISOString();
+		const pendingData = JSON.stringify({ [PENDING_VISITOR_ENROLLMENT_KEY]: tokenHash });
+		await db
+			.insertInto("users")
+			.values({
+				id,
+				email: normalizedEmail,
+				name: trimmedName,
+				avatar_url: null,
+				role: Role.SUBSCRIBER,
+				email_verified: 1,
+				data: pendingData,
+				disabled: 0,
+				created_at: nowIso,
+				updated_at: nowIso,
+			})
+			.execute();
+		createdFresh = true;
+		user = {
+			id,
+			email: normalizedEmail,
+			name: trimmedName,
+			avatarUrl: null,
+			role: Role.SUBSCRIBER,
+			emailVerified: true,
+			data: null,
+			disabled: false,
+			createdAt: new Date(nowIso),
+			updatedAt: new Date(nowIso),
+		};
+	}
+
+	try {
+		await savePasskey(adapter, user.id, verified, "Initial passkey");
+	} catch (credError) {
+		if (createdFresh) {
+			try {
+				await adapter.deleteUser(user.id);
+			} catch (cleanupError) {
+				console.error(
+					"[visitor-auth] compensating user delete failed; pending row remains resumable:",
+					cleanupError,
+				);
+			}
+		}
+		throw credError;
+	}
+
+	const consumed = await adapter.consumeToken(tokenHash, tokenType);
+	if (!consumed || consumed.expiresAt < new Date()) {
+		await adapter.deleteCredential(verified.credentialId).catch((cleanupError: unknown) => {
+			console.error(
+				"[visitor-auth] failed to remove losing-race passkey credential:",
+				cleanupError,
+			);
+		});
+		if (tokenType === "email_verify") {
+			throw new SignupError("invalid_token", "Invalid or expired verification");
+		}
+		throw new InviteError("invalid_token", "Invalid or expired invite");
+	}
+
+	// Clear the pending marker so the finalized account is eligible for login/recovery.
+	const currentRow = await db
+		.selectFrom("users")
+		.select("data")
+		.where("id", "=", user.id)
+		.executeTakeFirst();
+	const currentData = parseUserData(currentRow?.data);
+	if (currentData && PENDING_VISITOR_ENROLLMENT_KEY in currentData) {
+		delete currentData[PENDING_VISITOR_ENROLLMENT_KEY];
+		const finalizedData = Object.keys(currentData).length > 0 ? JSON.stringify(currentData) : null;
+		await db
+			.updateTable("users")
+			.set({ data: finalizedData, updated_at: new Date().toISOString() })
+			.where("id", "=", user.id)
+			.execute();
+	}
+
+	return user;
 }
 
 /** Default reserved platform-owned landing path for magic-link confirmation. */

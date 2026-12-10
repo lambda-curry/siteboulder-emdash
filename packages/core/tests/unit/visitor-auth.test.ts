@@ -24,7 +24,11 @@ import { createChallengeStore } from "../../src/auth/challenge-store.js";
 import { getVisitorPasskeyConfig } from "../../src/auth/passkey-config.js";
 import { checkRateLimitWithFallback, getClientIp } from "../../src/auth/rate-limit.js";
 import { startUserSession } from "../../src/auth/start-user-session.js";
-import { isEligibleVisitorUser } from "../../src/auth/visitor-auth.js";
+import {
+	cleanupStalePendingVisitorUser,
+	completeVisitorEnrollment,
+	isEligibleVisitorUser,
+} from "../../src/auth/visitor-auth.js";
 import type { Database } from "../../src/database/types.js";
 import { dispatchPluginApiRequest } from "../../src/plugins/http-route-dispatch.js";
 import { setupTestDatabase, teardownTestDatabase } from "../utils/test-db.js";
@@ -612,5 +616,162 @@ describe("visitor auth core invariants", () => {
 		// In unit test stubs virtualRevokeSession is undefined -> must fail closed 500 without clearing cookie
 		expect(response.status).toBe(500);
 		expect(cookieDelete).not.toHaveBeenCalled();
+	});
+
+	it("keeps visitor signup and invite enrollment recoverable even when both passkey persistence and compensating delete fail", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const adapter = createKyselyAdapter(db);
+		await adapter.createAllowedDomain("*", Role.SUBSCRIBER);
+
+		// --- 1. Signup double-failure -> same-token retry succeeds ---
+		let signupToken = "";
+		await requestSignup(
+			{
+				baseUrl: "https://community.siteboulder.com",
+				siteName: "Community",
+				allowWildcard: true,
+				maxRole: Role.SUBSCRIBER,
+				delayWhenUnsent: false,
+				sendStructuredEmail: async (payload) => {
+					signupToken = payload.token;
+				},
+			},
+			adapter,
+			"resumable-signup@example.com",
+		);
+		expect(signupToken).toBeTruthy();
+
+		const verifiedCred = {
+			credentialId: "cred-signup-1",
+			publicKey: new Uint8Array([1, 2, 3, 4]),
+			algorithm: -7,
+			counter: 0,
+			deviceType: "multiDevice" as const,
+			backedUp: true,
+			transports: ["internal"],
+		};
+
+		const failingAdapter = {
+			...adapter,
+			deleteUser: vi.fn(async () => {
+				throw new Error("D1 delete unavailable");
+			}),
+		};
+
+		// Both passkey persistence AND compensating deleteUser fail:
+		await expect(
+			completeVisitorEnrollment({
+				db,
+				adapter: failingAdapter,
+				token: signupToken,
+				tokenType: "email_verify",
+				name: "Resumable Member",
+				verified: verifiedCred,
+				persistPasskey: async () => {
+					throw new Error("D1 credential write failed");
+				},
+			}),
+		).rejects.toThrow("D1 credential write failed");
+		expect(failingAdapter.deleteUser).toHaveBeenCalledTimes(1);
+
+		// Pending user row cannot authenticate via magic link / session while incomplete
+		const pendingSignupUser = await adapter.getUserByEmail("resumable-signup@example.com");
+		expect(pendingSignupUser).not.toBeNull();
+		expect(await isEligibleVisitorUser(adapter, pendingSignupUser, db)).toBe(false);
+
+		// Retrying with the SAME unspent token succeeds once D1 recovers
+		const completedSignupUser = await completeVisitorEnrollment({
+			db,
+			adapter,
+			token: signupToken,
+			tokenType: "email_verify",
+			name: "Resumable Member",
+			verified: verifiedCred,
+		});
+		expect(completedSignupUser.id).toBe(pendingSignupUser!.id);
+		expect(completedSignupUser.role).toBe(Role.SUBSCRIBER);
+		expect(await adapter.countCredentialsByUserId(completedSignupUser.id)).toBe(1);
+		expect(await isEligibleVisitorUser(adapter, completedSignupUser, db)).toBe(true);
+
+		// Replaying the now-consumed signup token fails closed
+		await expect(
+			completeVisitorEnrollment({
+				db,
+				adapter,
+				token: signupToken,
+				tokenType: "email_verify",
+				name: "Replay",
+				verified: { ...verifiedCred, credentialId: "cred-replay" },
+			}),
+		).rejects.toThrow(/Invalid or expired/);
+
+		// Cleanup must NEVER delete a finalized user
+		await cleanupStalePendingVisitorUser(db, adapter, "resumable-signup@example.com");
+		expect(await adapter.getUserByEmail("resumable-signup@example.com")).not.toBeNull();
+
+		// --- 2. Invite double-failure -> fresh invite succeeds without USER_EXISTS ---
+		const admin = await adapter.createUser({
+			email: "admin-inviter@example.com",
+			name: "Admin",
+			role: Role.ADMIN,
+		});
+		let inviteToken1 = "";
+		await createInvite(
+			{
+				baseUrl: "https://community.siteboulder.com",
+				siteName: "Community",
+				sendStructuredEmail: async (payload) => {
+					inviteToken1 = payload.token;
+				},
+			},
+			adapter,
+			"resumable-invite@example.com",
+			Role.SUBSCRIBER,
+			admin.id,
+		);
+
+		await expect(
+			completeVisitorEnrollment({
+				db,
+				adapter: failingAdapter,
+				token: inviteToken1,
+				tokenType: "invite",
+				name: "Invited Member",
+				verified: { ...verifiedCred, credentialId: "cred-invite-1" },
+				persistPasskey: async () => {
+					throw new Error("D1 credential write failed");
+				},
+			}),
+		).rejects.toThrow("D1 credential write failed");
+
+		// Admin issues a fresh invite after cleanupStalePendingVisitorUser -> no USER_EXISTS
+		await cleanupStalePendingVisitorUser(db, adapter, "resumable-invite@example.com");
+		let inviteToken2 = "";
+		await createInvite(
+			{
+				baseUrl: "https://community.siteboulder.com",
+				siteName: "Community",
+				sendStructuredEmail: async (payload) => {
+					inviteToken2 = payload.token;
+				},
+			},
+			adapter,
+			"resumable-invite@example.com",
+			Role.SUBSCRIBER,
+			admin.id,
+		);
+		expect(inviteToken2).toBeTruthy();
+
+		const completedInviteUser = await completeVisitorEnrollment({
+			db,
+			adapter,
+			token: inviteToken2,
+			tokenType: "invite",
+			name: "Invited Member",
+			verified: { ...verifiedCred, credentialId: "cred-invite-2" },
+		});
+		expect(completedInviteUser.role).toBe(Role.SUBSCRIBER);
+		expect(await adapter.countCredentialsByUserId(completedInviteUser.id)).toBe(1);
+		expect(await isEligibleVisitorUser(adapter, completedInviteUser, db)).toBe(true);
 	});
 });

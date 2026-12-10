@@ -9,7 +9,7 @@ import type { APIRoute } from "astro";
 
 export const prerender = false;
 
-import { completeInvite, hashToken, InviteError, Role } from "@emdash-cms/auth";
+import { completeInvite, hashToken, InviteError } from "@emdash-cms/auth";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
 import { verifyRegistrationResponse, registerPasskey } from "@emdash-cms/auth/passkey";
 // @ts-ignore - virtual module
@@ -31,6 +31,7 @@ import { createChallengeStore } from "#auth/challenge-store.js";
 import { getPasskeyConfig, getVisitorPasskeyConfig } from "#auth/passkey-config.js";
 import { startUserSession } from "#auth/start-user-session.js";
 import {
+	completeVisitorEnrollment,
 	INVITE_COMPLETE_CONTEXT,
 	isVisitorAuthActive,
 	isVisitorAuthConfigured,
@@ -108,24 +109,21 @@ export const POST: APIRoute = async (context) => {
 			);
 		}
 
-		// Complete the invite - clamps role to SUBSCRIBER under visitorAuth
-		const user = await completeInvite(
-			adapter,
-			body.token,
-			{ name: body.name },
-			visitorAuth ? { maxRole: Role.SUBSCRIBER } : undefined,
-		);
-
-		// Register the passkey for the new user. If credential persistence fails
-		// after account creation, clean up the passkey-less user so an admin can
-		// issue a fresh invite instead of hitting USER_EXISTS.
-		try {
+		// Under visitorAuth, use resilient pending-enrollment flow so passkey write
+		// or cleanup failures never spend the token or leave an unrecoverable USER_EXISTS row.
+		let user;
+		if (visitorAuth) {
+			user = await completeVisitorEnrollment({
+				db: emdash.db,
+				adapter,
+				token: body.token,
+				tokenType: "invite",
+				name: body.name,
+				verified,
+			});
+		} else {
+			user = await completeInvite(adapter, body.token, { name: body.name });
 			await registerPasskey(adapter, user.id, verified, "Initial passkey");
-		} catch (credError) {
-			if (visitorAuth) {
-				await adapter.deleteUser(user.id).catch(() => {});
-			}
-			throw credError;
 		}
 
 		if (visitorAuth) {
