@@ -5081,6 +5081,7 @@ export class EmDashRuntime {
 		let usesDraftRevisions = false;
 		let draftStorageChanged = false;
 		let stagedWrite: ContentWrite | undefined;
+		let stagedDraftRevisionId: string | undefined;
 		if (processedData || bodyWithoutRev.references) {
 			if (collectionInfo?.supports?.includes("revisions")) {
 				usesDraftRevisions = true;
@@ -5245,6 +5246,7 @@ export class EmDashRuntime {
 
 					draftStorageChanged = true;
 					processedData = attemptData;
+					stagedDraftRevisionId = revision.id;
 					stagedWrite = {
 						rev: encodeRev({ ...existing, ...staged }),
 						...overlayDraft(existing, revision.data),
@@ -5360,7 +5362,14 @@ export class EmDashRuntime {
 			// Only the draft path knows its own write: the column handler reads the row again after
 			// writing, outside a transaction on D1, so that read can include another write.
 			if (stagedWrite && !liveMetaTouched) {
-				return { ...hydrated, liveContentChanged, saved: stagedWrite };
+				return {
+					...hydrated,
+					liveContentChanged,
+					saved: stagedWrite,
+					...(stagedDraftRevisionId !== undefined
+						? { savedDraftRevisionId: stagedDraftRevisionId }
+						: {}),
+				};
 			}
 			return { ...hydrated, liveContentChanged };
 		}

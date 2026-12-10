@@ -16,6 +16,10 @@ interface ToolbarConfig {
 	labels: ToolbarLabels;
 	/** Hide the pill but keep inline editing, for pages that show their own bar. */
 	hidden?: boolean;
+	/** Set false when the host renders its own review/comment layer. */
+	editorialComments?: boolean;
+	/** Set true when rendered in a managed preview host without direct EmDash admin/upload routes. */
+	managedHost?: boolean;
 }
 
 /**
@@ -96,12 +100,20 @@ function inlineScriptJson(value: unknown): string {
 }
 
 export function renderToolbar(config: ToolbarConfig): string {
-	const { editMode, isPreview, actionToken = "", labels, hidden = false } = config;
+	const {
+		editMode,
+		isPreview,
+		actionToken = "",
+		labels,
+		hidden = false,
+		editorialComments = true,
+		managedHost = false,
+	} = config;
 	const recoveryBadge = `<span class="emdash-tb-badge emdash-tb-badge--error">${escapeHtml(labels.sessionExpired)}</span>`;
 
 	return `
 <!-- EmDash Visual Editing Toolbar -->
-<div id="emdash-toolbar" data-edit-mode="${editMode}" data-preview="${isPreview}"${hidden ? " hidden" : ""}>
+<div id="emdash-toolbar" data-edit-mode="${editMode}" data-preview="${isPreview}" data-editorial-comments="${editorialComments}" data-managed-host="${managedHost}"${hidden ? " hidden" : ""}>
   <div class="emdash-tb-inner">
     <span class="emdash-tb-logo">EmDash</span>
 
@@ -696,17 +708,21 @@ export function renderToolbar(config: ToolbarConfig): string {
   if (!toolbar || !toggle || !statusEl || !publishBtn || !saveStatusEl) return;
 
   // Dismissed in this browser (localStorage flag, cleared on the next admin
-  // visit). Remove the toolbar entirely instead of rendering it.
-  try {
-    if (localStorage.getItem("emdash-toolbar-dismissed")) {
-      toolbar.remove();
-      return;
+  // visit). Remove the pill unless rendered in hidden/host-controlled mode.
+  if (!toolbar.hasAttribute("hidden")) {
+    try {
+      if (localStorage.getItem("emdash-toolbar-dismissed")) {
+        toolbar.remove();
+        return;
+      }
+    } catch (e) {
+      // localStorage unavailable — render normally
     }
-  } catch (e) {
-    // localStorage unavailable — render normally
   }
 
   var isEditMode = toolbar.getAttribute("data-edit-mode") === "true";
+  var editorialCommentsEnabled = toolbar.getAttribute("data-editorial-comments") !== "false";
+  var isManagedHost = toolbar.getAttribute("data-managed-host") === "true";
   var visualActionToken = ${inlineScriptJson(actionToken)};
   var visualActionTokenErrorCode = ${inlineScriptJson(VISUAL_ACTION_TOKEN_INVALID)};
   var toolbarLabels = ${inlineScriptJson(labels)};
@@ -835,9 +851,16 @@ export function renderToolbar(config: ToolbarConfig): string {
     }
   }
 
+  function emitToolbarSave(state, extra) {
+    document.dispatchEvent(new CustomEvent("emdash:save", {
+      detail: Object.assign({ state: state, source: "toolbar" }, extra || {})
+    }));
+  }
+
   // Listen for save events from inline editors (e.g. PT editor)
   document.addEventListener("emdash:save", function(e) {
     var detail = e.detail || {};
+    if (detail.source === "toolbar") return;
     if (detail.state) {
       setSaveState(detail.state);
     }
@@ -854,15 +877,34 @@ export function renderToolbar(config: ToolbarConfig): string {
   document.addEventListener("emdash:content-changed", function(e) {
     var detail = e.detail || {};
     if (detail.collection && detail.id) {
+      if (typeof detail.rev === "string") {
+        updateEntryRev(detail.collection, detail.id, detail.rev);
+      }
       showUnpublishedChanges(detail.collection, detail.id);
     }
   });
 
   // --- Entry status ---
   var pendingEntries = new Map();
+  var revByEntry = new Map();
 
   function entryKey(collection, id) {
     return JSON.stringify([collection, id]);
+  }
+
+  function updateEntryRev(collection, id, nextRev) {
+    if (typeof nextRev !== "string" || !nextRev) return;
+    revByEntry.set(entryKey(collection, id), nextRev);
+    document.querySelectorAll("[data-emdash-ref]").forEach(function(element) {
+      try {
+        var ref = JSON.parse(element.getAttribute("data-emdash-ref"));
+        if (ref && ref.collection === collection && ref.id === id) {
+          element.setAttribute("data-emdash-rev", nextRev);
+        }
+      } catch (e) {
+        // ignore parse errors
+      }
+    });
   }
 
   function updateStatus() {
@@ -878,7 +920,12 @@ export function renderToolbar(config: ToolbarConfig): string {
     document.querySelectorAll("[data-emdash-ref]").forEach(function(element) {
       try {
         var ref = JSON.parse(element.getAttribute("data-emdash-ref"));
-        if (!ref || !ref.collection || !ref.id || !ref.status) return;
+        if (!ref || !ref.collection || !ref.id) return;
+        var elRev = element.getAttribute("data-emdash-rev");
+        if (elRev) {
+          revByEntry.set(entryKey(ref.collection, ref.id), elRev);
+        }
+        if (!ref.status) return;
         if (!adminRef) adminRef = ref;
         if (ref.status === "draft" || (ref.status === "published" && ref.hasDraft)) {
           pendingEntries.set(entryKey(ref.collection, ref.id), ref);
@@ -1025,25 +1072,55 @@ export function renderToolbar(config: ToolbarConfig): string {
   // succeeded, after the save badge already shows the outcome.
   function saveField(collection, id, field, value) {
     setSaveState("saving");
+    emitToolbarSave("saving", { collection: collection, id: id });
+    var currentRev = revByEntry.get(entryKey(collection, id));
+    var payload = { data: { [field]: value } };
+    if (currentRev) {
+      payload._rev = currentRev;
+    }
     var saved = ecFetch("/_emdash/api/content/" + encodeURIComponent(collection) + "/" + encodeURIComponent(id), {
       method: "PUT",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ data: { [field]: value } }),
+      body: JSON.stringify(payload),
     })
     .then(function(res) {
-      if (res.ok) {
-        setSaveState("saved");
-        // A save creates/updates a draft — show unpublished changes
-        showUnpublishedChanges(collection, id);
-        return true;
-      }
-      setSaveState("error");
-      console.error("Save failed:", res.status);
-      return false;
+      return res.json().catch(function() { return null; }).then(function(body) {
+        if (res.ok) {
+          var nextRev = body && body.data && typeof body.data._rev === "string" ? body.data._rev : undefined;
+          if (nextRev) updateEntryRev(collection, id, nextRev);
+          setSaveState("saved");
+          emitToolbarSave("saved", { collection: collection, id: id, rev: nextRev });
+          // A save creates/updates a draft — show unpublished changes
+          showUnpublishedChanges(collection, id);
+          document.dispatchEvent(new CustomEvent("emdash:content-changed", {
+            detail: { collection: collection, id: id, rev: nextRev }
+          }));
+          return true;
+        }
+        var err = body && body.error && typeof body.error === "object" ? body.error : {};
+        var errCode = typeof err.code === "string" ? err.code : undefined;
+        var errMsg = typeof err.message === "string" ? err.message : undefined;
+        var errDetails = body && body.details && typeof body.details === "object" ? body.details : undefined;
+        setSaveState("error");
+        emitToolbarSave("error", Object.assign({
+          status: res.status,
+          code: errCode,
+          message: errMsg,
+          collection: collection,
+          id: id
+        }, errDetails ? { details: errDetails } : {}));
+        console.error("Save failed:", res.status, errCode || "");
+        return false;
+      });
     })
     .catch(function(err) {
       setSaveState("error");
+      emitToolbarSave("error", {
+        message: (err && err.message) || toolbarLabels.saveFailed,
+        collection: collection,
+        id: id
+      });
       console.error("Save failed:", err);
       return false;
     });
@@ -1135,11 +1212,10 @@ export function renderToolbar(config: ToolbarConfig): string {
     // Track dirty state via input events
     function handleInput() {
       var current = readText().trim();
-      if (current !== originalText.trim()) {
-        setSaveState("unsaved");
-      } else {
-        setSaveState("idle");
-      }
+      var nextState = current !== originalText.trim() ? "unsaved" : "idle";
+      var changed = saveState !== nextState;
+      setSaveState(nextState);
+      if (changed) emitToolbarSave(nextState, { collection: annotation.collection, id: annotation.id });
     }
 
     function handleBlur() {
@@ -1155,6 +1231,7 @@ export function renderToolbar(config: ToolbarConfig): string {
         saveField(annotation.collection, annotation.id, annotation.field, newValue);
       } else {
         setSaveState("idle");
+        emitToolbarSave("idle", { collection: annotation.collection, id: annotation.id });
       }
     }
 
@@ -1166,6 +1243,7 @@ export function renderToolbar(config: ToolbarConfig): string {
       if (e.key === "Escape") {
         element.textContent = originalText;
         setSaveState("idle");
+        emitToolbarSave("idle", { collection: annotation.collection, id: annotation.id });
         element.blur();
       }
     }
@@ -1215,6 +1293,22 @@ export function renderToolbar(config: ToolbarConfig): string {
 
   // Fallback: open admin
   function openAdmin(annotation) {
+    if (isManagedHost) {
+      var openEvent = new CustomEvent("emdash:open-admin", {
+        cancelable: true,
+        detail: { collection: annotation.collection, id: annotation.id, field: annotation.field }
+      });
+      var notCanceled = document.dispatchEvent(openEvent);
+      if (notCanceled) {
+        emitToolbarSave("error", {
+          code: "OPEN_IN_CMS",
+          message: "Edit this field in EmDash CMS.",
+          collection: annotation.collection,
+          id: annotation.id
+        });
+      }
+      return;
+    }
     var url = "/_emdash/admin/content/" + encodeURIComponent(annotation.collection) + "/" + encodeURIComponent(annotation.id);
     if (annotation.field) {
       url += "?field=" + encodeURIComponent(annotation.field);
@@ -1311,10 +1405,12 @@ export function renderToolbar(config: ToolbarConfig): string {
 
     html += '<div class="emdash-img-actions">';
     html += '  <button class="emdash-img-btn emdash-img-btn--primary" data-action="browse">' + escapeAttr(toolbarLabels.replaceImage) + '</button>';
-    html += '  <label class="emdash-img-btn" style="cursor:pointer">';
-    html += '    ' + escapeAttr(toolbarLabels.uploadImage);
-    html += '    <input type="file" accept="image/*" id="emdash-img-upload" style="display:none" />';
-    html += '  </label>';
+    if (!isManagedHost) {
+      html += '  <label class="emdash-img-btn" style="cursor:pointer">';
+      html += '    ' + escapeAttr(toolbarLabels.uploadImage);
+      html += '    <input type="file" accept="image/*" id="emdash-img-upload" style="display:none" />';
+      html += '  </label>';
+    }
     if (currentSrc) {
       html += '  <button class="emdash-img-btn emdash-img-btn--danger" data-action="remove">' + escapeAttr(toolbarLabels.removeImage) + '</button>';
     }
@@ -1356,10 +1452,12 @@ export function renderToolbar(config: ToolbarConfig): string {
     });
 
     var uploadInput = popover.querySelector("#emdash-img-upload");
-    uploadInput.addEventListener("change", function(e) {
-      var file = e.target.files && e.target.files[0];
-      if (file) handleImageUpload(file, popover, annotation, currentValue, element, imgEl);
-    });
+    if (uploadInput) {
+      uploadInput.addEventListener("change", function(e) {
+        var file = e.target.files && e.target.files[0];
+        if (file) handleImageUpload(file, popover, annotation, currentValue, element, imgEl);
+      });
+    }
 
     var removeBtn = popover.querySelector('[data-action="remove"]');
     if (removeBtn) {
@@ -1389,23 +1487,25 @@ export function renderToolbar(config: ToolbarConfig): string {
       }, 500);
     });
 
-    // Handle drag and drop on the popover body
-    var body = popover.querySelector(".emdash-img-popover-body");
-    body.addEventListener("dragover", function(e) {
-      e.preventDefault();
-      body.classList.add("emdash-img-drop");
-    });
-    body.addEventListener("dragleave", function() {
-      body.classList.remove("emdash-img-drop");
-    });
-    body.addEventListener("drop", function(e) {
-      e.preventDefault();
-      body.classList.remove("emdash-img-drop");
-      var file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (file && file.type.startsWith("image/")) {
-        handleImageUpload(file, popover, annotation, currentValue, element, imgEl);
-      }
-    });
+    if (!isManagedHost) {
+      // Handle drag and drop on the popover body
+      var body = popover.querySelector(".emdash-img-popover-body");
+      body.addEventListener("dragover", function(e) {
+        e.preventDefault();
+        body.classList.add("emdash-img-drop");
+      });
+      body.addEventListener("dragleave", function() {
+        body.classList.remove("emdash-img-drop");
+      });
+      body.addEventListener("drop", function(e) {
+        e.preventDefault();
+        body.classList.remove("emdash-img-drop");
+        var file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (file && file.type.startsWith("image/")) {
+          handleImageUpload(file, popover, annotation, currentValue, element, imgEl);
+        }
+      });
+    }
   }
 
   function positionPopover(popover, targetRect, viewportW, viewportH) {
@@ -2407,7 +2507,7 @@ export function renderToolbar(config: ToolbarConfig): string {
     document.dispatchEvent(new CustomEvent("emdash:editorial-comments-start"));
   }
 
-  if (isEditMode) {
+  if (isEditMode && editorialCommentsEnabled) {
     startEditorialComments();
   }
 

@@ -32,7 +32,11 @@ import {
 } from "../object-cache/index.js";
 import type { CacheHint } from "../query.js";
 import { requestCached } from "../request-cache.js";
-import { getRequestContext } from "../request-context.js";
+import {
+	getRequestContext,
+	matchesIncludedDraftLifecycle,
+	selectedDraftMapForCollection,
+} from "../request-context.js";
 import { chunks, SQL_BATCH_SIZE } from "../utils/chunks.js";
 import { sanitizeHref } from "../utils/url.js";
 import type { Menu, MenuItem, MenuItemRow } from "./types.js";
@@ -473,6 +477,7 @@ interface ContentReferenceRow {
 	translation_group: string;
 	status: string;
 	deleted_at: string | null;
+	live_revision_id: string | null;
 }
 
 interface ResolvedContentReference {
@@ -489,11 +494,25 @@ async function resolveContentReferences(
 	locale: string,
 ): Promise<ContentReferenceLookup> {
 	// Edit mode renders drafts, so a menu link to one still leads somewhere there.
-	const editMode = getRequestContext()?.editMode === true;
-	const isVisible = (row: { status: string; deleted_at: string | null }) =>
-		row.deleted_at === null && (editMode || row.status === "published");
+	// When selective draftSelection is active, only published entries or included
+	// draft lifecycles resolve — across both Browse and Edit modes.
+	const ctx = getRequestContext();
+	const editMode = ctx?.editMode === true;
+	const hasDraftSelection = ctx?.draftSelection !== undefined;
 	const entries = await Promise.all(
 		Array.from(references, async ([collection, referenceGroups]) => {
+			const selectedDrafts = selectedDraftMapForCollection(ctx, collection);
+			const isVisible = (row: {
+				id: string;
+				status: string;
+				deleted_at: string | null;
+				live_revision_id: string | null;
+			}) =>
+				row.deleted_at === null &&
+				(row.status === "published" ||
+					(hasDraftSelection
+						? matchesIncludedDraftLifecycle(selectedDrafts, row.id, row.live_revision_id)
+						: editMode));
 			const lookup = new Map<string, ResolvedContentReference>();
 			const localized = new Map<string, ContentReferenceRow>();
 			const found = new Set<string>();
@@ -501,7 +520,7 @@ async function resolveContentReferences(
 				validateIdentifier(collection, "menu item collection");
 				for (const batch of chunks([...referenceGroups], SQL_BATCH_SIZE)) {
 					const result = await sql<ContentReferenceRow>`
-						SELECT id, slug, published_at, locale, translation_group, status, deleted_at
+						SELECT id, slug, published_at, locale, translation_group, status, deleted_at, live_revision_id
 						FROM ${sql.ref(`ec_${collection}`)}
 						WHERE translation_group IN (${sql.join(batch)})
 					`.execute(db);
@@ -522,9 +541,12 @@ async function resolveContentReferences(
 				const unresolved = [...referenceGroups].filter((id) => !found.has(id));
 				for (const batch of chunks(unresolved, SQL_BATCH_SIZE)) {
 					const result = await sql<
-						Pick<ContentReferenceRow, "id" | "slug" | "published_at" | "status" | "deleted_at">
+						Pick<
+							ContentReferenceRow,
+							"id" | "slug" | "published_at" | "status" | "deleted_at" | "live_revision_id"
+						>
 					>`
-						SELECT id, slug, published_at, status, deleted_at FROM ${sql.ref(`ec_${collection}`)}
+						SELECT id, slug, published_at, status, deleted_at, live_revision_id FROM ${sql.ref(`ec_${collection}`)}
 						WHERE id IN (${sql.join(batch)})
 					`.execute(db);
 					for (const row of result.rows) {

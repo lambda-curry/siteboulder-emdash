@@ -156,6 +156,7 @@ export function useInlineEditorialComments({
 	entryId,
 	field,
 	beforeDraft,
+	enabled = true,
 }: {
 	editor: Editor | null;
 	bridge: React.MutableRefObject<EditorialCommentsBridge>;
@@ -165,6 +166,8 @@ export function useInlineEditorialComments({
 	field: string;
 	/** Runs before a new thread's popover opens, so the thread's block is saved with its key. */
 	beforeDraft: () => void;
+	/** Set false when rendered in a host that disables EmDash's native editorial comments. */
+	enabled?: boolean;
 }): InlineEditorialComments {
 	const threadsRef = React.useRef<InlineThread[]>([]);
 	// The anchor of the thread being written, until the toolbar reports it saved.
@@ -290,15 +293,16 @@ export function useInlineEditorialComments({
 		setEditorialHighlights(editor.state, editor.view.dispatch, { highlights });
 	}, [editor, field]);
 
-	bridge.current = labels
-		? {
-				onActivate: (threadId) => openThread(threadId, false),
-				onCommentShortcut: startComment,
-			}
-		: {};
+	bridge.current =
+		enabled && labels
+			? {
+					onActivate: (threadId) => openThread(threadId, false),
+					onCommentShortcut: startComment,
+				}
+			: {};
 
 	React.useEffect(() => {
-		if (!editor) return;
+		if (!editor || !enabled) return;
 		const clearNotice = ({ transaction }: { transaction: Transaction }) => {
 			if (transaction.docChanged || transaction.selectionSet) setNotice(null);
 		};
@@ -306,10 +310,10 @@ export function useInlineEditorialComments({
 		return () => {
 			editor.off("transaction", clearNotice);
 		};
-	}, [editor]);
+	}, [editor, enabled]);
 
 	React.useEffect(() => {
-		if (!editor) return;
+		if (!editor || !enabled) return;
 		const announce = () => {
 			if (!root) return;
 			document.dispatchEvent(
@@ -354,11 +358,11 @@ export function useInlineEditorialComments({
 			document.removeEventListener(EDITORIAL_EVENTS.closed, onClosed);
 			document.removeEventListener(EDITORIAL_EVENTS.start, announce);
 		};
-	}, [collection, editor, entryId, field, matches, root, showThreads]);
+	}, [collection, editor, enabled, entryId, field, matches, root, showThreads]);
 
 	const syncAnchors = React.useCallback(
 		(rev: string | undefined, savedDoc: Editor["state"]["doc"]) => {
-			if (!editor || editor.isDestroyed || !labels) return true;
+			if (!enabled || !editor || editor.isDestroyed || !labels) return true;
 			const { doc } = editor.state;
 			if (!doc.eq(savedDoc)) return false;
 			const located = new Map(

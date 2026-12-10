@@ -19,6 +19,7 @@ import {
 	clonePortableTextValue,
 } from "../content/portable-text-lists.js";
 import { getEditMeta } from "../query.js";
+import { getRequestContext } from "../request-context.js";
 // @ts-ignore - virtual module
 import { pluginBlockComponents } from "virtual:emdash/block-components";
 import { emdashComponents } from "./index.js";
@@ -41,6 +42,7 @@ const {
 
 // Check for edit metadata (attached as non-enumerable property by query functions)
 const editMeta = getEditMeta(value);
+const managedVisualEditing = getRequestContext()?.managedVisualEditing === true;
 
 // Merge: EmDash defaults < Plugin block components < User components
 const withPlugins = mergeComponents(emdashComponents, { type: pluginBlockComponents });
@@ -68,6 +70,9 @@ if (!editMeta) {
 		collection={editMeta.collection}
 		entryId={editMeta.id}
 		field={editMeta.field}
+		rev={editMeta.rev}
+		disableEditorialComments={managedVisualEditing}
+		managedHost={managedVisualEditing}
 		tablePlaceholder={tablePlaceholder}
 	/>
 ) : (

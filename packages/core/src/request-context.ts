@@ -24,6 +24,23 @@ import { createDeferredTaskTracker, type DeferredTaskTracker } from "./deferred-
 import type { SiteSettings } from "./settings/types.js";
 
 /**
+ * Per-collection map of entry ID -> expected `live_revision_id` (`null` for
+ * unpublished entries) identifying which native draft lifecycles are included
+ * in a Site Boulder website draft preview render.
+ */
+export type CollectionDraftSelection = ReadonlyMap<string, string | null>;
+
+/** Selective draft inclusions keyed by collection slug, then entry ID. */
+export type DraftSelectionMap = ReadonlyMap<string, CollectionDraftSelection>;
+
+/**
+ * Non-enumerable symbol stashing computed optimistic-lock `_rev` on entry
+ * `data` only during `editMode` renders.
+ * @internal
+ */
+export const ENTRY_REV = Symbol.for("emdash:entryRev");
+
+/**
  * Lightweight always-on counters surfaced in Server-Timing.
  *
  * Bumped by the Kysely log hook (db queries) and by `requestCached`
@@ -66,6 +83,17 @@ export function createRequestMetrics(start: number): RequestMetrics {
 export interface EmDashRequestContext {
 	/** Whether the current request is in visual editing mode */
 	editMode: boolean;
+	/**
+	 * Selective draft inclusions keyed by collection slug, then entry ID -> expected liveRevisionId.
+	 * When defined (even as an empty map), renders merge ONLY current drafts belonging to matching
+	 * included lifecycles into published content across Browse, Review, and Edit.
+	 */
+	draftSelection?: DraftSelectionMap;
+	/**
+	 * True when rendered inside a managed Site Boulder preview host that bridges
+	 * visual edits instead of exposing native CMS session/upload routes directly.
+	 */
+	managedVisualEditing?: boolean;
 	/**
 	 * The response may be stored by Astro's route cache.
 	 *
@@ -183,4 +211,25 @@ export function runInFreshRequestContext<T>(fn: () => Promise<T>): Promise<T> {
  */
 export function getRequestContext(): EmDashRequestContext | undefined {
 	return storage.getStore();
+}
+
+const EMPTY_DRAFT_SELECTION: CollectionDraftSelection = new Map();
+
+export function selectedDraftMapForCollection(
+	ctx: EmDashRequestContext | undefined,
+	collection: string,
+): CollectionDraftSelection | undefined {
+	if (ctx?.draftSelection === undefined) return undefined;
+	return ctx.draftSelection.get(collection) ?? EMPTY_DRAFT_SELECTION;
+}
+
+export function matchesIncludedDraftLifecycle(
+	selection: CollectionDraftSelection | undefined,
+	entryId: string,
+	liveRevisionId: string | null | undefined,
+): boolean {
+	if (!selection || !selection.has(entryId)) return false;
+	const normalized =
+		typeof liveRevisionId === "string" && liveRevisionId.length > 0 ? liveRevisionId : null;
+	return selection.get(entryId) === normalized;
 }

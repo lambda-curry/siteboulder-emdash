@@ -17,6 +17,7 @@ export interface CMSAnnotation {
 /** The shape returned when spreading an edit annotation onto an element */
 export interface FieldAnnotation {
 	"data-emdash-ref": string;
+	"data-emdash-rev"?: string;
 }
 
 export interface EditableOptions {
@@ -24,6 +25,8 @@ export interface EditableOptions {
 	status?: string;
 	/** true when draftRevisionId exists and differs from liveRevisionId */
 	hasDraft?: boolean;
+	/** Optimistic-locking entry revision token when available */
+	rev?: string;
 }
 
 /**
@@ -45,24 +48,29 @@ export function createEditable(
 		...(options?.status && { status: options.status }),
 		...(options?.hasDraft && { hasDraft: true }),
 	};
+	const revAttr = options?.rev ? { "data-emdash-rev": options.rev } : {};
 
 	return new Proxy(
 		{},
 		{
 			get(_, prop) {
-				if (prop === "toJSON") return () => ({ "data-emdash-ref": JSON.stringify(base) });
+				if (prop === "toJSON") {
+					return () => ({ "data-emdash-ref": JSON.stringify(base), ...revAttr });
+				}
 				if (typeof prop === "symbol") return undefined;
 
 				// data-emdash-ref access returns the entry-level string
 				if (prop === "data-emdash-ref") return JSON.stringify(base);
+				if (prop === "data-emdash-rev") return options?.rev;
 
 				// Field-level: return a FieldAnnotation for the specific field
 				return {
 					"data-emdash-ref": JSON.stringify({ ...base, field: String(prop) }),
+					...revAttr,
 				} satisfies FieldAnnotation;
 			},
 			ownKeys() {
-				return ["data-emdash-ref"];
+				return options?.rev ? ["data-emdash-ref", "data-emdash-rev"] : ["data-emdash-ref"];
 			},
 			getOwnPropertyDescriptor(_, prop) {
 				if (prop === "data-emdash-ref") {
@@ -70,6 +78,13 @@ export function createEditable(
 						configurable: true,
 						enumerable: true,
 						value: JSON.stringify(base),
+					};
+				}
+				if (prop === "data-emdash-rev" && options?.rev) {
+					return {
+						configurable: true,
+						enumerable: true,
+						value: options.rev,
 					};
 				}
 				return undefined;
