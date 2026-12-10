@@ -140,6 +140,8 @@ export function getAuthoritativeClientIpHeaders(config: EmDashConfig | null | un
 }
 
 const PENDING_VISITOR_ENROLLMENT_KEY = "_sbo_pending_visitor_enrollment";
+const CONSUMED_VISITOR_ENROLLMENT_TYPE = "consumed_visitor_enrollment";
+const RECEIPT_NO_EXPIRY = "9999-12-31T23:59:59.999Z";
 
 function parseUserData(raw: string | null | undefined): Record<string, unknown> | null {
 	if (!raw) return null;
@@ -157,12 +159,29 @@ function getPendingEnrollmentHash(raw: string | null | undefined): string | null
 	return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+async function hasConsumedEnrollmentReceipt(
+	db: Kysely<Database>,
+	userId: string,
+	pendingHash: string,
+): Promise<boolean> {
+	const receipt = await db
+		.selectFrom("auth_tokens")
+		.select("hash")
+		.where("hash", "=", pendingHash)
+		.where("user_id", "=", userId)
+		.where("type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE)
+		.executeTakeFirst();
+	return receipt !== undefined;
+}
+
 /**
  * Verify that `user` is eligible for local visitor authentication/session resolution:
  * - exists and is not disabled
  * - role is strictly Role.SUBSCRIBER (10)
  * - has no `external:*` linked account in `oauth_accounts`
- * - is not an incomplete 0-passkey pending enrollment row
+ * - if a pending-enrollment marker is still present in `users.data`, requires
+ *   BOTH a stored passkey AND the durable `consumed_visitor_enrollment` receipt
+ *   written atomically when the single-use token was spent
  */
 export async function isEligibleVisitorUser(
 	adapter: Pick<AuthAdapter, "getOAuthAccountsByUserId" | "countCredentialsByUserId">,
@@ -177,9 +196,13 @@ export async function isEligibleVisitorUser(
 			.select("data")
 			.where("id", "=", user.id)
 			.executeTakeFirst();
-		if (getPendingEnrollmentHash(row?.data) !== null) {
-			const credCount = await adapter.countCredentialsByUserId(user.id);
-			if (credCount === 0) return false;
+		const pendingHash = getPendingEnrollmentHash(row?.data);
+		if (pendingHash !== null) {
+			const [credCount, consumedReceipt] = await Promise.all([
+				adapter.countCredentialsByUserId(user.id),
+				hasConsumedEnrollmentReceipt(db, user.id, pendingHash),
+			]);
+			if (credCount === 0 || !consumedReceipt) return false;
 		}
 	}
 	const linkedAccounts = await adapter.getOAuthAccountsByUserId(user.id);
@@ -187,30 +210,34 @@ export async function isEligibleVisitorUser(
 }
 
 async function isIncompletePendingVisitorRow(
-	adapter: Pick<AuthAdapter, "countCredentialsByUserId" | "getOAuthAccountsByUserId">,
+	db: Kysely<Database>,
+	adapter: Pick<AuthAdapter, "getOAuthAccountsByUserId">,
 	row: { id: string; role: number; disabled: number; data: string | null },
 ): Promise<boolean> {
 	if (row.role !== Role.SUBSCRIBER || row.disabled !== 0) return false;
-	if (getPendingEnrollmentHash(row.data) === null) return false;
-	const [credCount, linkedAccounts] = await Promise.all([
-		adapter.countCredentialsByUserId(row.id),
+	const pendingHash = getPendingEnrollmentHash(row.data);
+	if (pendingHash === null) return false;
+	const [linkedAccounts, consumedReceipt] = await Promise.all([
 		adapter.getOAuthAccountsByUserId(row.id),
+		hasConsumedEnrollmentReceipt(db, row.id, pendingHash),
 	]);
-	return credCount === 0 && !linkedAccounts.some((a) => a.provider.startsWith("external:"));
+	if (consumedReceipt) return false;
+	return !linkedAccounts.some((a) => a.provider.startsWith("external:"));
 }
 
 /**
- * Atomically delete a pending visitor row ONLY if it still carries the exact
- * pending `data` payload, is an active Subscriber, has zero passkey credentials,
- * and has no `external:*` OAuth account links. Prevents TOCTOU races where
- * cleanup pauses while enrollment finishes and persists a passkey.
+ * Atomically delete an uncommitted pending visitor row ONLY if it still carries
+ * the exact pending `data` payload, is an active Subscriber, has no durable
+ * `consumed_visitor_enrollment` receipt, and has no `external:*` OAuth links.
+ * Because finalization clears `users.data` BEFORE deleting the receipt, no
+ * committed or finalized user can ever match this predicate.
  */
 async function deletePendingVisitorUserAtomically(
 	db: Kysely<Database>,
 	userId: string,
 	expectedData: string,
 ): Promise<void> {
-	await db
+	const deleted = await db
 		.deleteFrom("users")
 		.where("id", "=", userId)
 		.where("role", "=", Role.SUBSCRIBER)
@@ -219,7 +246,10 @@ async function deletePendingVisitorUserAtomically(
 		.where(({ not, exists, selectFrom }) =>
 			not(
 				exists(
-					selectFrom("credentials").select("id").whereRef("credentials.user_id", "=", "users.id"),
+					selectFrom("auth_tokens")
+						.select("hash")
+						.whereRef("auth_tokens.user_id", "=", "users.id")
+						.where("auth_tokens.type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE),
 				),
 			),
 		)
@@ -233,7 +263,11 @@ async function deletePendingVisitorUserAtomically(
 				),
 			),
 		)
-		.execute();
+		.returning(["id"])
+		.executeTakeFirst();
+	if (deleted) {
+		await db.deleteFrom("credentials").where("user_id", "=", userId).execute();
+	}
 }
 
 /**
@@ -254,7 +288,7 @@ export async function cleanupStalePendingVisitorUser(
 		.where("email", "=", normalized)
 		.executeTakeFirst();
 	if (!row || !row.data) return;
-	if (await isIncompletePendingVisitorRow(adapter, row)) {
+	if (await isIncompletePendingVisitorRow(db, adapter, row)) {
 		if (beforeDelete) await beforeDelete();
 		await deletePendingVisitorUserAtomically(db, row.id, row.data);
 	}
@@ -288,7 +322,12 @@ export async function completeVisitorEnrollment(params: {
 		name: string,
 	) => Promise<unknown>;
 	deletePendingUser?: (userId: string, expectedData: string) => Promise<void>;
-	clearPendingMarker?: (userId: string) => Promise<void>;
+	consumeEnrollmentToken?: (
+		tokenHash: string,
+		tokenType: "email_verify" | "invite",
+		userId: string,
+	) => Promise<boolean>;
+	clearPendingMarker?: (userId: string, tokenHash: string) => Promise<void>;
 }): Promise<User> {
 	const { db, adapter, token, tokenType, name, verified } = params;
 	const savePasskey = params.persistPasskey ?? registerPasskey;
@@ -296,6 +335,28 @@ export async function completeVisitorEnrollment(params: {
 		params.deletePendingUser ??
 		((userId: string, expectedData: string) =>
 			deletePendingVisitorUserAtomically(db, userId, expectedData));
+	const consumeTokenWithReceipt =
+		params.consumeEnrollmentToken ??
+		(async (hash: string, type: "email_verify" | "invite", userId: string): Promise<boolean> => {
+			const updated = await db
+				.updateTable("auth_tokens")
+				.set({
+					type: CONSUMED_VISITOR_ENROLLMENT_TYPE,
+					user_id: userId,
+					expires_at: RECEIPT_NO_EXPIRY,
+				})
+				.where("hash", "=", hash)
+				.where("type", "=", type)
+				.where("expires_at", ">", new Date().toISOString())
+				.where(({ exists, selectFrom }) =>
+					exists(
+						selectFrom("users").select("id").where("id", "=", userId).where("disabled", "=", 0),
+					),
+				)
+				.returning(["hash"])
+				.executeTakeFirst();
+			return updated !== undefined;
+		});
 	const tokenHash = hashToken(token);
 
 	const validated =
@@ -339,19 +400,21 @@ export async function completeVisitorEnrollment(params: {
 	let createdFresh = false;
 	let pendingDataJson: string;
 	if (existingRow) {
-		if (!(await isIncompletePendingVisitorRow(adapter, existingRow))) {
+		if (!existingRow.data || !(await isIncompletePendingVisitorRow(db, adapter, existingRow))) {
 			if (tokenType === "email_verify") {
 				throw new SignupError("user_exists", "An account with this email already exists");
 			}
 			throw new InviteError("user_exists", "A user with this email already exists");
 		}
-		// Resume interrupted pending enrollment (either same token retry or replacement token).
+		// Atomically resume interrupted pending enrollment (either same token retry
+		// or replacement token), refusing if a concurrent enrollment committed or
+		// finalized this row in the meantime.
 		const nowIso = new Date().toISOString();
 		pendingDataJson = JSON.stringify({
 			...parseUserData(existingRow.data),
 			[PENDING_VISITOR_ENROLLMENT_KEY]: tokenHash,
 		});
-		await db
+		const resumed = await db
 			.updateTable("users")
 			.set({
 				name: trimmedName ?? existingRow.name,
@@ -359,7 +422,37 @@ export async function completeVisitorEnrollment(params: {
 				updated_at: nowIso,
 			})
 			.where("id", "=", existingRow.id)
-			.execute();
+			.where("role", "=", Role.SUBSCRIBER)
+			.where("disabled", "=", 0)
+			.where("data", "=", existingRow.data)
+			.where(({ not, exists, selectFrom }) =>
+				not(
+					exists(
+						selectFrom("auth_tokens")
+							.select("hash")
+							.whereRef("auth_tokens.user_id", "=", "users.id")
+							.where("auth_tokens.type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE),
+					),
+				),
+			)
+			.where(({ not, exists, selectFrom }) =>
+				not(
+					exists(
+						selectFrom("oauth_accounts")
+							.select("id")
+							.whereRef("oauth_accounts.user_id", "=", "users.id")
+							.where("oauth_accounts.provider", "like", "external:%"),
+					),
+				),
+			)
+			.returning(["id"])
+			.executeTakeFirst();
+		if (!resumed) {
+			if (tokenType === "email_verify") {
+				throw new SignupError("user_exists", "An account with this email already exists");
+			}
+			throw new InviteError("user_exists", "A user with this email already exists");
+		}
 		user = {
 			id: existingRow.id,
 			email: existingRow.email,
@@ -407,7 +500,26 @@ export async function completeVisitorEnrollment(params: {
 	}
 
 	try {
-		await savePasskey(adapter, user.id, verified, "Initial passkey");
+		const existingCred = await adapter.getCredentialById(verified.credentialId);
+		if (!existingCred || existingCred.userId !== user.id) {
+			if (!createdFresh) {
+				await db
+					.deleteFrom("credentials")
+					.where("user_id", "=", user.id)
+					.where(({ not, exists, selectFrom }) =>
+						not(
+							exists(
+								selectFrom("auth_tokens")
+									.select("hash")
+									.where("auth_tokens.user_id", "=", user.id)
+									.where("auth_tokens.type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE),
+							),
+						),
+					)
+					.execute();
+			}
+			await savePasskey(adapter, user.id, verified, "Initial passkey");
+		}
 	} catch (credError) {
 		if (createdFresh) {
 			try {
@@ -422,8 +534,26 @@ export async function completeVisitorEnrollment(params: {
 		throw credError;
 	}
 
-	const consumed = await adapter.consumeToken(tokenHash, tokenType);
-	if (!consumed || consumed.expiresAt < new Date()) {
+	let consumed: boolean;
+	try {
+		consumed = await consumeTokenWithReceipt(tokenHash, tokenType, user.id);
+	} catch (consumeError) {
+		// Token was NOT consumed: best-effort remove the uncommitted credential so
+		// cleanup can reclaim the row; even if this fails, `isEligibleVisitorUser`
+		// strictly rejects the user until a `consumed_visitor_enrollment` receipt exists.
+		await adapter.deleteCredential(verified.credentialId).catch((cleanupError: unknown) => {
+			console.error(
+				"[visitor-auth] failed to remove uncommitted passkey after token consumption error:",
+				cleanupError,
+			);
+		});
+		if (createdFresh) {
+			await deletePending(user.id, pendingDataJson).catch(() => {});
+		}
+		throw consumeError;
+	}
+
+	if (!consumed) {
 		await adapter.deleteCredential(verified.credentialId).catch((cleanupError: unknown) => {
 			console.error(
 				"[visitor-auth] failed to remove losing-race passkey credential:",
@@ -436,13 +566,13 @@ export async function completeVisitorEnrollment(params: {
 		throw new InviteError("invalid_token", "Invalid or expired invite");
 	}
 
-	// Best-effort clear of the pending marker. Even if this final housekeeping write
-	// fails transiently, the user + passkey are durably committed, `isEligibleVisitorUser`
-	// treats any Subscriber with >= 1 passkey as eligible, and atomic pending cleanup
-	// never deletes users that have a credential.
+	// Best-effort housekeeping: clear the pending marker in `users.data` FIRST,
+	// then delete the `consumed_visitor_enrollment` receipt from `auth_tokens`.
+	// If either write fails transiently, the durable receipt remains in `auth_tokens`,
+	// so `isEligibleVisitorUser` stays `true` and atomic cleanup never deletes the user.
 	try {
 		if (params.clearPendingMarker) {
-			await params.clearPendingMarker(user.id);
+			await params.clearPendingMarker(user.id, tokenHash);
 		} else {
 			const currentRow = await db
 				.selectFrom("users")
@@ -460,10 +590,15 @@ export async function completeVisitorEnrollment(params: {
 					.where("id", "=", user.id)
 					.execute();
 			}
+			await db
+				.deleteFrom("auth_tokens")
+				.where("hash", "=", tokenHash)
+				.where("type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE)
+				.execute();
 		}
 	} catch (finalizeError) {
 		console.error(
-			"[visitor-auth] non-fatal pending marker cleanup error after credential commit:",
+			"[visitor-auth] non-fatal pending marker cleanup error after token consumption receipt:",
 			finalizeError,
 		);
 	}
