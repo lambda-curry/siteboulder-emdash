@@ -121,6 +121,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	for (const args of documentListeners.splice(0)) document.removeEventListener(...args);
+	delete (document as unknown as Record<symbol, unknown>)[Symbol.for("emdash.entrySaveQueues")];
 	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	document.body.innerHTML = "";
@@ -577,9 +578,10 @@ describe("toolbar Publish while a save is in flight", () => {
 		delete actGlobal.IS_REACT_ACT_ENVIRONMENT;
 	});
 
-	async function mountEntry() {
+	async function mountEntry(titleId = "post-1") {
+		const titleRef = JSON.stringify({ collection: "posts", id: titleId, field: "title" });
 		mountEditablePage(
-			`<article data-emdash-ref='${entry}'><h1 data-emdash-ref='${ref("title")}'>Hello</h1><div id="body"></div></article>`,
+			`<article data-emdash-ref='${entry}'><h1 data-emdash-ref='${titleRef}'>Hello</h1><div id="body"></div></article>`,
 		);
 		root = createRoot(document.getElementById("body")!);
 		await act(async () => {
@@ -658,7 +660,7 @@ describe("toolbar Publish while a save is in flight", () => {
 	it("publishes once when another save finishes while Publish waits", async () => {
 		const answerBody = holdSave("body");
 		const answerTitle = holdSave("title");
-		await mountEntry();
+		await mountEntry("post-2");
 
 		await editBody(document.querySelector("h1")!);
 		await editTitle();
@@ -681,7 +683,7 @@ describe("toolbar Publish while a save is in flight", () => {
 
 	it("waits for a body save that a later field save finished before", async () => {
 		const answerBody = holdSave("body");
-		await mountEntry();
+		await mountEntry("post-2");
 
 		await editBody(document.querySelector("h1")!);
 		await editTitle();

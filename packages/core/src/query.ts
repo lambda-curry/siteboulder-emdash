@@ -535,6 +535,27 @@ function getEntryRev(entry: { data?: unknown }): string | undefined {
 	return typeof desc?.value === "string" && desc.value ? desc.value : undefined;
 }
 
+/**
+ * When a revision read skipped attaching a newer row's `_rev` because another write
+ * advanced `draft_revision_id` between reads, preserve the first read's `_rev` so edits
+ * made against the rendered draft fail safely with a conflict instead of overwriting it.
+ */
+function copyEditRevIfMissing(
+	targetEntry: { data?: unknown },
+	sourceEntry: { data?: unknown },
+): void {
+	const target = entryData(targetEntry);
+	if (Object.getOwnPropertyDescriptor(target, ENTRY_REV)) return;
+	const sourceRev = getEntryRev(sourceEntry);
+	if (!sourceRev) return;
+	Object.defineProperty(target, ENTRY_REV, {
+		value: sourceRev,
+		enumerable: false,
+		configurable: true,
+		writable: false,
+	});
+}
+
 /** Extract edit options from entry data for the proxy */
 function entryEditOptions(entry: { data?: unknown }): EditableOptions {
 	const data = entryData(entry);
@@ -1402,6 +1423,7 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 						locale,
 					});
 					if (!draftError && draftEntry && dataStr(entryData(draftEntry), "slug") === id) {
+						copyEditRevIfMissing(draftEntry, tokenEntry);
 						return successResult(wrapEntry(draftEntry), {
 							isPreview: true,
 							fallbackLocale,
@@ -1411,49 +1433,66 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 				}
 			}
 
+			const resolveStagedSelectedDraft = async (): Promise<EntryResult<D> | null> => {
+				if (!selection || selection.size === 0) return null;
+				const matchedId = await findSelectedDraftEntryIdByStagedSlug(type, id, selection, locale);
+				if (!matchedId) return null;
+				const { entry: matchedEntry, error: matchedError } = await getLiveEntry(COLLECTION_NAME, {
+					type,
+					id: matchedId,
+					locale,
+				});
+				const matchedData = matchedEntry ? entryData(matchedEntry) : undefined;
+				const matchedLiveRev = matchedData ? dataStr(matchedData, "liveRevisionId") || null : null;
+				const matchedDraftRev = matchedData ? dataStr(matchedData, "draftRevisionId") : undefined;
+				if (
+					!matchedError &&
+					matchedEntry &&
+					matchedDraftRev &&
+					matchesIncludedDraftLifecycle(selection, matchedId, matchedLiveRev)
+				) {
+					const {
+						entry: draftEntry,
+						error: draftError,
+						cacheHint: draftCacheHint,
+					} = await getLiveEntry(COLLECTION_NAME, {
+						type,
+						id: matchedId,
+						revisionId: matchedDraftRev,
+						locale,
+					});
+					if (!draftError && draftEntry && dataStr(entryData(draftEntry), "slug") === id) {
+						copyEditRevIfMissing(draftEntry, matchedEntry);
+						return successResult(wrapEntry(draftEntry), {
+							isPreview: true,
+							fallbackLocale,
+							cacheHint: draftCacheHint ?? {},
+						});
+					}
+				}
+				return null;
+			};
+
+			const baseSelected = Boolean(
+				hasSelection &&
+				selection &&
+				baseEntry &&
+				matchesIncludedDraftLifecycle(
+					selection,
+					entryDatabaseId(baseEntry),
+					dataStr(entryData(baseEntry), "liveRevisionId") || null,
+				),
+			);
+
 			if (
 				hasSelection &&
 				selection &&
 				selection.size > 0 &&
-				(!baseEntry || baseError?.name === "LiveEntryNotFoundError")
+				(!baseError || baseError.name === "LiveEntryNotFoundError") &&
+				(!baseEntry || !baseSelected)
 			) {
-				const matchedId = await findSelectedDraftEntryIdByStagedSlug(type, id, selection, locale);
-				if (matchedId) {
-					const { entry: matchedEntry, error: matchedError } = await getLiveEntry(COLLECTION_NAME, {
-						type,
-						id: matchedId,
-						locale,
-					});
-					const matchedData = matchedEntry ? entryData(matchedEntry) : undefined;
-					const matchedLiveRev = matchedData
-						? dataStr(matchedData, "liveRevisionId") || null
-						: null;
-					const matchedDraftRev = matchedData ? dataStr(matchedData, "draftRevisionId") : undefined;
-					if (
-						!matchedError &&
-						matchedEntry &&
-						matchedDraftRev &&
-						matchesIncludedDraftLifecycle(selection, matchedId, matchedLiveRev)
-					) {
-						const {
-							entry: draftEntry,
-							error: draftError,
-							cacheHint: draftCacheHint,
-						} = await getLiveEntry(COLLECTION_NAME, {
-							type,
-							id: matchedId,
-							revisionId: matchedDraftRev,
-							locale,
-						});
-						if (!draftError && draftEntry && dataStr(entryData(draftEntry), "slug") === id) {
-							return successResult(wrapEntry(draftEntry), {
-								isPreview: true,
-								fallbackLocale,
-								cacheHint: draftCacheHint ?? {},
-							});
-						}
-					}
-				}
+				const staged = await resolveStagedSelectedDraft();
+				if (staged) return staged;
 			}
 
 			if (baseError) {
@@ -1464,20 +1503,15 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 
 			if (!baseEntry) continue; // Try next locale in chain
 
-			if (hasSelection && selection) {
-				const dbId = entryDatabaseId(baseEntry);
-				const baseData = entryData(baseEntry);
-				const liveRevisionId = dataStr(baseData, "liveRevisionId") || null;
-				if (!matchesIncludedDraftLifecycle(selection, dbId, liveRevisionId)) {
-					if (isVisible(baseEntry)) {
-						return successResult(wrapEntry(baseEntry), {
-							isPreview: false,
-							fallbackLocale,
-							cacheHint: cacheHint ?? {},
-						});
-					}
-					continue;
+			if (hasSelection && selection && !baseSelected) {
+				if (isVisible(baseEntry)) {
+					return successResult(wrapEntry(baseEntry), {
+						isPreview: false,
+						fallbackLocale,
+						cacheHint: cacheHint ?? {},
+					});
 				}
+				continue;
 			}
 
 			// Preview tokens are item-scoped: verify the resolved entry matches.
@@ -1515,6 +1549,17 @@ async function resolveEmDashEntry<T extends string, D = InferCollectionData<T>>(
 				});
 
 				if (!draftError && draftEntry) {
+					if (
+						hasSelection &&
+						selection &&
+						selection.size > 0 &&
+						entryDatabaseId(baseEntry) !== id &&
+						dataStr(entryData(draftEntry), "slug") !== id
+					) {
+						const staged = await resolveStagedSelectedDraft();
+						if (staged) return staged;
+					}
+					copyEditRevIfMissing(draftEntry, baseEntry);
 					return successResult(wrapEntry(draftEntry), {
 						isPreview: serveDrafts,
 						fallbackLocale,
@@ -1670,7 +1715,12 @@ export async function getEmDashReferences<D = Record<string, unknown>>(
 		const hasSelection = ctx?.draftSelection !== undefined;
 		const selection = hasSelection ? selectedDraftMapForCollection(ctx, type) : undefined;
 		let entry = await repo.findByIdOrSlug(type, addressed.id, addressed.locale);
-		if (!entry && selection && selection.size > 0) {
+		const entrySelected = Boolean(
+			entry &&
+			selection &&
+			matchesIncludedDraftLifecycle(selection, entry.id, entry.liveRevisionId ?? null),
+		);
+		if (selection && selection.size > 0 && (!entry || !entrySelected)) {
 			const matchedId = await findSelectedDraftEntryIdByStagedSlug(
 				type,
 				addressed.id,
@@ -1678,7 +1728,8 @@ export async function getEmDashReferences<D = Record<string, unknown>>(
 				addressed.locale,
 			);
 			if (matchedId) {
-				entry = await repo.findById(type, matchedId);
+				const stagedEntry = await repo.findById(type, matchedId);
+				if (stagedEntry) entry = stagedEntry;
 			}
 		}
 		if (!entry?.translationGroup) return { entries: [] };

@@ -887,9 +887,29 @@ export function renderToolbar(config: ToolbarConfig): string {
   // --- Entry status ---
   var pendingEntries = new Map();
   var revByEntry = new Map();
+  var ENTRY_SAVE_QUEUES = Symbol.for("emdash.entrySaveQueues");
 
   function entryKey(collection, id) {
     return JSON.stringify([collection, id]);
+  }
+
+  function enqueueEntrySave(collection, id, run) {
+    var host = typeof document !== "undefined" ? document : globalThis;
+    var queues = host[ENTRY_SAVE_QUEUES];
+    if (!(queues instanceof Map)) {
+      queues = new Map();
+      host[ENTRY_SAVE_QUEUES] = queues;
+    }
+    var key = entryKey(collection, id);
+    var prev = queues.get(key);
+    var next = prev ? prev.then(run, run) : run();
+    var tail;
+    function clear() {
+      if (queues.get(key) === tail) queues.delete(key);
+    }
+    tail = next.then(clear, clear);
+    queues.set(key, tail);
+    return next;
   }
 
   function updateEntryRev(collection, id, nextRev) {
@@ -1071,58 +1091,63 @@ export function renderToolbar(config: ToolbarConfig): string {
   // Save a single field value. Never rejects: resolves to whether the save
   // succeeded, after the save badge already shows the outcome.
   function saveField(collection, id, field, value) {
-    setSaveState("saving");
-    emitToolbarSave("saving", { collection: collection, id: id });
-    var currentRev = revByEntry.get(entryKey(collection, id));
-    var payload = { data: { [field]: value } };
-    if (currentRev) {
-      payload._rev = currentRev;
-    }
-    var saved = ecFetch("/_emdash/api/content/" + encodeURIComponent(collection) + "/" + encodeURIComponent(id), {
-      method: "PUT",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    })
-    .then(function(res) {
-      return res.json().catch(function() { return null; }).then(function(body) {
-        if (res.ok) {
-          var nextRev = body && body.data && typeof body.data._rev === "string" ? body.data._rev : undefined;
-          if (nextRev) updateEntryRev(collection, id, nextRev);
-          setSaveState("saved");
-          emitToolbarSave("saved", { collection: collection, id: id, rev: nextRev });
-          // A save creates/updates a draft — show unpublished changes
-          showUnpublishedChanges(collection, id);
-          document.dispatchEvent(new CustomEvent("emdash:content-changed", {
-            detail: { collection: collection, id: id, rev: nextRev }
-          }));
-          return true;
-        }
-        var err = body && body.error && typeof body.error === "object" ? body.error : {};
-        var errCode = typeof err.code === "string" ? err.code : undefined;
-        var errMsg = typeof err.message === "string" ? err.message : undefined;
-        var errDetails = body && body.details && typeof body.details === "object" ? body.details : undefined;
+    var saved = enqueueEntrySave(collection, id, function() {
+      setSaveState("saving");
+      emitToolbarSave("saving", { collection: collection, id: id });
+      var currentRev = revByEntry.get(entryKey(collection, id));
+      var payload = { data: { [field]: value } };
+      if (currentRev) {
+        payload._rev = currentRev;
+      }
+      return ecFetch("/_emdash/api/content/" + encodeURIComponent(collection) + "/" + encodeURIComponent(id), {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+      .then(function(res) {
+        return res.json().catch(function() { return null; }).then(function(body) {
+          if (res.ok) {
+            var headerRev = res.headers && typeof res.headers.get === "function" ? res.headers.get("x-emdash-saved-rev") : null;
+            var nextRev = (typeof headerRev === "string" && headerRev) || (body && body.data && typeof body.data._rev === "string" ? body.data._rev : undefined);
+            if (nextRev) updateEntryRev(collection, id, nextRev);
+            setSaveState("saved");
+            emitToolbarSave("saved", { collection: collection, id: id, rev: nextRev });
+            // A save creates/updates a draft — show unpublished changes
+            showUnpublishedChanges(collection, id);
+            document.dispatchEvent(new CustomEvent("emdash:content-changed", {
+              detail: { collection: collection, id: id, rev: nextRev }
+            }));
+            return true;
+          }
+          var err = body && body.error && typeof body.error === "object" ? body.error : {};
+          var errCode = typeof err.code === "string" ? err.code : undefined;
+          var errMsg = typeof err.message === "string" ? err.message : undefined;
+          var errDetails = err.details && typeof err.details === "object"
+            ? err.details
+            : (body && body.details && typeof body.details === "object" ? body.details : undefined);
+          setSaveState("error");
+          emitToolbarSave("error", Object.assign({
+            status: res.status,
+            code: errCode,
+            message: errMsg,
+            collection: collection,
+            id: id
+          }, errDetails ? { details: errDetails } : {}));
+          console.error("Save failed:", res.status, errCode || "");
+          return false;
+        });
+      })
+      .catch(function(err) {
         setSaveState("error");
-        emitToolbarSave("error", Object.assign({
-          status: res.status,
-          code: errCode,
-          message: errMsg,
+        emitToolbarSave("error", {
+          message: (err && err.message) || toolbarLabels.saveFailed,
           collection: collection,
           id: id
-        }, errDetails ? { details: errDetails } : {}));
-        console.error("Save failed:", res.status, errCode || "");
+        });
+        console.error("Save failed:", err);
         return false;
       });
-    })
-    .catch(function(err) {
-      setSaveState("error");
-      emitToolbarSave("error", {
-        message: (err && err.message) || toolbarLabels.saveFailed,
-        collection: collection,
-        id: id
-      });
-      console.error("Save failed:", err);
-      return false;
     });
     trackSave(saved);
     return saved;
@@ -1140,6 +1165,7 @@ export function renderToolbar(config: ToolbarConfig): string {
 
   // Plain text inline editing (contenteditable)
   var currentlyEditing = null;
+  var elementSaveSeq = new WeakMap();
 
   // Browsers add line breaks while editing as <br> or <div> elements (Shift+Enter,
   // pasted lines), which textContent drops.
@@ -1200,7 +1226,13 @@ export function renderToolbar(config: ToolbarConfig): string {
     }
 
     currentlyEditing = element;
-    var originalText = readText();
+    var focusText = readText();
+    var hadFailedSave = element.hasAttribute("data-emdash-save-failed");
+    var hasStoredBaseline = element.hasAttribute("data-emdash-original-text");
+    var originalText = (hadFailedSave || hasStoredBaseline) && hasStoredBaseline
+      ? element.getAttribute("data-emdash-original-text")
+      : focusText;
+    var escaped = false;
 
     element.setAttribute("data-emdash-editing", "");
     element.contentEditable = "plaintext-only";
@@ -1227,9 +1259,27 @@ export function renderToolbar(config: ToolbarConfig): string {
       currentlyEditing = null;
 
       var newValue = readText().trim();
-      if (newValue !== originalText.trim()) {
-        saveField(annotation.collection, annotation.id, annotation.field, newValue);
-      } else {
+      var changedFromSaved = newValue !== originalText.trim();
+      var changedDuringEdit = newValue !== focusText.trim();
+      if (!escaped && changedFromSaved && (changedDuringEdit || hadFailedSave)) {
+        var seq = (elementSaveSeq.get(element) || 0) + 1;
+        elementSaveSeq.set(element, seq);
+        if (!element.hasAttribute("data-emdash-original-text")) {
+          element.setAttribute("data-emdash-original-text", originalText);
+        }
+        saveField(annotation.collection, annotation.id, annotation.field, newValue).then(function(ok) {
+          if (elementSaveSeq.get(element) !== seq) return;
+          if (ok) {
+            element.removeAttribute("data-emdash-save-failed");
+            element.removeAttribute("data-emdash-original-text");
+          } else {
+            element.setAttribute("data-emdash-save-failed", "1");
+          }
+        });
+      } else if (!changedFromSaved) {
+        elementSaveSeq.set(element, (elementSaveSeq.get(element) || 0) + 1);
+        element.removeAttribute("data-emdash-save-failed");
+        element.removeAttribute("data-emdash-original-text");
         setSaveState("idle");
         emitToolbarSave("idle", { collection: annotation.collection, id: annotation.id });
       }
@@ -1241,7 +1291,11 @@ export function renderToolbar(config: ToolbarConfig): string {
         element.blur();
       }
       if (e.key === "Escape") {
+        escaped = true;
+        elementSaveSeq.set(element, (elementSaveSeq.get(element) || 0) + 1);
         element.textContent = originalText;
+        element.removeAttribute("data-emdash-save-failed");
+        element.removeAttribute("data-emdash-original-text");
         setSaveState("idle");
         emitToolbarSave("idle", { collection: annotation.collection, id: annotation.id });
         element.blur();
@@ -1276,7 +1330,10 @@ export function renderToolbar(config: ToolbarConfig): string {
     .then(function(body) {
       var item = body && body.data && body.data.item;
       var stored = item && item.data ? item.data[annotation.field] : null;
-      if (typeof stored === "string" && stored.trim() === (element.textContent || "").trim()) {
+      var baseline = element.hasAttribute("data-emdash-save-failed") && element.hasAttribute("data-emdash-original-text")
+        ? element.getAttribute("data-emdash-original-text")
+        : (element.textContent || "");
+      if (typeof stored === "string" && stored.trim() === baseline.trim()) {
         startTextEdit(element, annotation, caret, true);
       } else {
         openAdmin(annotation);

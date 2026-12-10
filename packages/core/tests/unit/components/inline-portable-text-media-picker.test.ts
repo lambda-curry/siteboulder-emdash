@@ -185,7 +185,7 @@ describe("inline Portable Text image picker and image toolbar", () => {
 		);
 	}
 
-	async function mount(value: PortableTextValue, entryId = "post-1") {
+	async function mount(value: PortableTextValue, entryId = "post-1", managedHost = false) {
 		const container = document.createElement("div");
 		document.body.append(container);
 		const root = createRoot(container);
@@ -197,6 +197,7 @@ describe("inline Portable Text image picker and image toolbar", () => {
 					collection: "posts",
 					entryId,
 					field: "body",
+					managedHost,
 				}),
 			);
 		});
@@ -953,5 +954,20 @@ describe("inline Portable Text image picker and image toolbar", () => {
 			image.click();
 		});
 		expect(editable.querySelector(".ProseMirror-selectednode")).not.toBeNull();
+	});
+
+	it("keeps Replace image library-only when managedHost is true", async () => {
+		stubMedia({
+			providers: [{ id: "unsplash", name: "Unsplash", capabilities: { search: true } }],
+		});
+		const editable = await mount([IMAGE_BLOCK], "post-1", true);
+		const toolbar = await selectImage(editable);
+		const replace = toolbarButton(toolbar, "Replace");
+		await click(replace);
+
+		const dialog = await picker("Replace image");
+		await option(dialog, "photo-2.jpg");
+		expect(dialog.querySelectorAll('[role="tab"]')).toHaveLength(0);
+		expect(requests.some((u) => u.includes("/_emdash/api/media/providers"))).toBe(false);
 	});
 });

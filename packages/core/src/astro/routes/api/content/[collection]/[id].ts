@@ -149,16 +149,15 @@ export const PUT: APIRoute = async ({ params, request, locals, cache }) => {
 		const data =
 			result.data && typeof result.data === "object"
 				? (result.data as {
-						item?: { draftRevisionId?: string | null; liveRevisionId?: string | null };
-						_rev?: string;
+						item?: { liveRevisionId?: string | null };
 					})
 				: undefined;
-		const savedRev = result.saved?.rev ?? data?._rev;
+		const savedRev = result.saved?.rev;
 		const savedDraftRev =
 			"savedDraftRevisionId" in result &&
 			(typeof result.savedDraftRevisionId === "string" || result.savedDraftRevisionId === null)
 				? result.savedDraftRevisionId
-				: data?.item?.draftRevisionId;
+				: undefined;
 		const liveRev = data?.item?.liveRevisionId;
 		if (typeof savedRev === "string") response.headers.set("x-emdash-saved-rev", savedRev);
 		if (typeof savedDraftRev === "string" || savedDraftRev === null) {

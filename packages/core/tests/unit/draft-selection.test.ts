@@ -39,6 +39,7 @@ import {
 	getEmDashReferences,
 } from "../../src/query.js";
 import {
+	ENTRY_REV,
 	runWithContext,
 	type DraftSelectionMap,
 	type EmDashRequestContext,
@@ -562,5 +563,125 @@ describe("selective draftSelection rendering", () => {
 			"Excluded Draft Item",
 			"Stale Draft Item",
 		]);
+	});
+
+	it("prefers a selected draft staged slug over an unselected published row and over a selected row whose draft moved away", async () => {
+		const registry = new SchemaRegistry(ctx.db);
+		await new RelationRepository(ctx.db).create({
+			slug: "related_posts",
+			parentCollection: "post",
+			childCollection: "post",
+			parentLabel: "Related",
+			childLabel: "Posts",
+		});
+		await registry.createField("post", {
+			slug: "related_posts",
+			label: "Related posts",
+			type: "reference",
+			validation: { relation: "related_posts", relationSide: "parent", targetCollection: "post" },
+		});
+
+		const selectedA = await publishedWithDraft("slug-a", "Live A", "Draft A at B", "slug-b");
+		const unselectedB = await publishedWithDraft("slug-b", "Live B", "Unselected Draft B");
+		const selectedA2 = await publishedWithDraft("slug-a2", "Live A2", "Draft A2 at B2", "slug-b2");
+		const selectedB2 = await publishedWithDraft("slug-b2", "Live B2", "Moved B2", "slug-b2-moved");
+		const selectedB3 = await publishedWithDraft("slug-b3", "Live B3", "Stayed B3", "slug-b3");
+
+		await new RelationRepository(ctx.db).addReference(
+			"related_posts",
+			selectedA.item.translationGroup!,
+			unselectedB.item.translationGroup!,
+		);
+
+		const sel = selectionMap([
+			{
+				collection: "post",
+				id: selectedA.item.id,
+				liveRevisionId: selectedA.item.liveRevisionId ?? null,
+			},
+			{
+				collection: "post",
+				id: selectedA2.item.id,
+				liveRevisionId: selectedA2.item.liveRevisionId ?? null,
+			},
+			{
+				collection: "post",
+				id: selectedB2.item.id,
+				liveRevisionId: selectedB2.item.liveRevisionId ?? null,
+			},
+			{
+				collection: "post",
+				id: selectedB3.item.id,
+				liveRevisionId: selectedB3.item.liveRevisionId ?? null,
+			},
+		]);
+
+		const res = await runSelected(sel, true, async () => ({
+			bySlugB: await getEmDashEntry("post", "slug-b"),
+			refsBySlugB: await getEmDashReferences("post", "slug-b", "related_posts"),
+			bySlugB2: await getEmDashEntry("post", "slug-b2"),
+			bySlugB3: await getEmDashEntry("post", "slug-b3"),
+		}));
+
+		expect(res.bySlugB.entry?.data).toMatchObject({ id: selectedA.item.id, title: "Draft A at B" });
+		expect(res.bySlugB.isPreview).toBe(true);
+		expect(
+			res.refsBySlugB.entries.map((e) => (e.data as { id?: string; title?: string }).title),
+		).toEqual(["Live B"]);
+		expect(res.bySlugB2.entry?.data).toMatchObject({
+			id: selectedA2.item.id,
+			title: "Draft A2 at B2",
+		});
+		expect(res.bySlugB2.isPreview).toBe(true);
+		expect(res.bySlugB3.entry?.data).toMatchObject({ id: selectedB3.item.id, title: "Stayed B3" });
+	});
+
+	it("preserves the first read _rev when another draft write advances draft_revision_id before the revision read", async () => {
+		const pub = await publishedWithDraft("race-post", "Live Race", "Draft 1");
+		const { emdashLoader } = await import("../../src/loader.js");
+		const astroContent = await import("astro:content");
+		const origGetLiveEntry = astroContent.getLiveEntry;
+
+		let raceTriggered = false;
+		const spy = vi
+			.spyOn(astroContent, "getLiveEntry")
+			.mockImplementation(async (name: string, filter: Record<string, unknown>) => {
+				if (!raceTriggered && filter?.revisionId === pub.revisionId) {
+					raceTriggered = true;
+					const rev2 = await revisionRepo.create({
+						collection: "post",
+						entryId: pub.item.id,
+						data: { title: "Draft 2" },
+					});
+					await contentRepo.setDraftRevision("post", pub.item.id, rev2.id);
+				}
+				return origGetLiveEntry(name as never, filter as never);
+			});
+
+		try {
+			const res = await runWithContext({ editMode: true, db: ctx.db }, async () => {
+				const entryRes = await getEmDashEntry("post", pub.item.id);
+				const staleRevEntry = await emdashLoader().loadEntry!({
+					filter: { type: "post", id: pub.item.id, revisionId: pub.revisionId } as never,
+				});
+				return { staleRevEntry, entryRes };
+			});
+
+			expect(raceTriggered).toBe(true);
+			const updated = (await contentRepo.findById("post", pub.item.id))!;
+			const rev2 = encodeRev(updated);
+			expect(rev2).not.toBe(pub.rev);
+
+			expect(res.entryRes.entry?.data).toMatchObject({ title: "Draft 1" });
+			expect(res.entryRes.entry?.edit.title["data-emdash-rev"]).toBe(pub.rev);
+			expect(
+				Object.getOwnPropertyDescriptor(
+					(res.staleRevEntry as { data: Record<string, unknown> }).data,
+					ENTRY_REV,
+				),
+			).toBeUndefined();
+		} finally {
+			spy.mockRestore();
+		}
 	});
 });

@@ -51,6 +51,26 @@ import {
 
 // ── Helpers ────────────────────────────────────────────────────────
 
+const KEEPALIVE_MAX_BYTES = 60_000;
+const ENTRY_SAVE_QUEUES = Symbol.for("emdash.entrySaveQueues");
+
+function enqueueEntrySave<T>(collection: string, id: string, run: () => Promise<T>): Promise<T> {
+	const host: object = typeof document !== "undefined" ? document : globalThis;
+	const raw: unknown = Reflect.get(host, ENTRY_SAVE_QUEUES);
+	const queues: Map<unknown, unknown> = raw instanceof Map ? raw : new Map<unknown, unknown>();
+	if (raw !== queues) Reflect.set(host, ENTRY_SAVE_QUEUES, queues);
+	const key = JSON.stringify([collection, id]);
+	const prev: unknown = queues.get(key);
+	const next = prev ? Promise.resolve(prev).then(run, run) : run();
+	let tail: Promise<void>;
+	const clear = () => {
+		if (queues.get(key) === tail) queues.delete(key);
+	};
+	tail = next.then(clear, clear);
+	queues.set(key, tail);
+	return next;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
@@ -66,9 +86,12 @@ async function parseSaveFailure(
 		if (!isPlainRecord(errVal)) return {};
 		const code = typeof errVal.code === "string" ? errVal.code : undefined;
 		const message = typeof errVal.message === "string" ? errVal.message : undefined;
-		const details = isPlainRecord(body.details)
-			? Object.fromEntries(Object.entries(body.details))
-			: undefined;
+		const rawDetails = isPlainRecord(errVal.details)
+			? errVal.details
+			: isPlainRecord(body.details)
+				? body.details
+				: undefined;
+		const details = rawDetails ? Object.fromEntries(Object.entries(rawDetails)) : undefined;
 		return { code, message, details };
 	} catch {
 		return {};
@@ -77,6 +100,8 @@ async function parseSaveFailure(
 
 /** The entry revision a successful save response reports, if it has one. */
 async function savedRev(response: Response): Promise<string | undefined> {
+	const headerRev = response.headers?.get?.("x-emdash-saved-rev");
+	if (typeof headerRev === "string" && headerRev.length > 0) return headerRev;
 	try {
 		const body: unknown = await response.json();
 		if (!body || typeof body !== "object" || !("data" in body)) return undefined;
@@ -158,6 +183,9 @@ export function InlinePortableTextEditor({
 	// produced, then the one each successful save sent. `save()` does nothing
 	// while the current document is structurally equal to it (`Node.eq`).
 	const savedDocRef = React.useRef<Editor["state"]["doc"] | null>(null);
+	const inFlightDocRef = React.useRef<Editor["state"]["doc"] | null>(null);
+	const inFlightKeepaliveRef = React.useRef(false);
+	const pendingRetryRef = React.useRef(false);
 	const revRef = React.useRef<string | undefined>(rev);
 	const savingRef = React.useRef(false);
 	const editorRef = React.useRef<ReturnType<typeof useEditor>>(null);
@@ -271,42 +299,84 @@ export function InlinePortableTextEditor({
 
 	const save = React.useCallback(
 		async (options?: { keepalive?: boolean }) => {
-			// A pagehide flush must not be skipped: an in-flight blur save is
-			// cancelled by the navigation, so the keepalive request is the only
-			// one that can still land.
 			if (loadError) return;
-			if (savingRef.current && !options?.keepalive) return;
+			const isKeepaliveFlush = Boolean(options?.keepalive);
+			const initialDoc = editorRef.current?.state.doc;
+			if (!initialDoc || !savedDocRef.current) return;
 
-			const doc = editorRef.current?.state.doc;
-			if (!doc || !savedDocRef.current) return;
-			if (doc.eq(savedDocRef.current)) {
-				const unsynced = unsyncedRevRef.current;
-				if (unsynced && syncAnchorsRef.current(unsynced.rev, doc)) unsyncedRevRef.current = null;
-				return;
+			if (!isKeepaliveFlush) {
+				if (savingRef.current) {
+					pendingRetryRef.current = true;
+					return;
+				}
+				if (initialDoc.eq(savedDocRef.current)) {
+					const unsynced = unsyncedRevRef.current;
+					if (unsynced && syncAnchorsRef.current(unsynced.rev, initialDoc))
+						unsyncedRevRef.current = null;
+					return;
+				}
+			} else {
+				if (initialDoc.eq(savedDocRef.current)) {
+					const unsynced = unsyncedRevRef.current;
+					if (unsynced && syncAnchorsRef.current(unsynced.rev, initialDoc))
+						unsyncedRevRef.current = null;
+					return;
+				}
+				// Ordinary saves send `keepalive: true` when within browser limits, so
+				// an already in-flight save for the exact same document survives unload
+				// without pagehide firing a duplicate colliding PUT with the same `_rev`.
+				if (
+					savingRef.current &&
+					inFlightKeepaliveRef.current &&
+					inFlightDocRef.current &&
+					initialDoc.eq(inFlightDocRef.current)
+				) {
+					return;
+				}
 			}
 
-			savingRef.current = true;
+			const ownsSavingFlag = !savingRef.current;
+			if (ownsSavingFlag) savingRef.current = true;
+			if (!isKeepaliveFlush) pendingRetryRef.current = false;
 			let settle = () => {};
 			const done = new Promise<void>((resolve) => {
 				settle = () => resolve();
 			});
 			// The visual-editing toolbar holds Publish until `done` settles.
 			document.dispatchEvent(new CustomEvent("emdash:save-pending", { detail: { done } }));
-			try {
+
+			const performSave = async (keepaliveOverride?: boolean) => {
+				const doc = editorRef.current?.state.doc;
+				if (!doc || !savedDocRef.current) return;
+				if (doc.eq(savedDocRef.current)) {
+					const unsynced = unsyncedRevRef.current;
+					if (unsynced && syncAnchorsRef.current(unsynced.rev, doc)) unsyncedRevRef.current = null;
+					return;
+				}
+
 				const blocks = getBlocks();
 				const currentRev = revRef.current;
+				const bodyStr = JSON.stringify({
+					data: { [field]: blocks },
+					skipRevision: true,
+					...(currentRev ? { _rev: currentRev } : {}),
+				});
+				const useKeepalive =
+					keepaliveOverride ?? new TextEncoder().encode(bodyStr).byteLength <= KEEPALIVE_MAX_BYTES;
+
+				if (!isKeepaliveFlush) {
+					inFlightDocRef.current = doc;
+					inFlightKeepaliveRef.current = useKeepalive;
+				}
+
 				const res = await fetch(
 					`/_emdash/api/content/${encodeURIComponent(collection)}/${encodeURIComponent(entryId)}`,
 					{
 						method: "PUT",
 						credentials: "same-origin",
 						headers: { "Content-Type": "application/json", "X-EmDash-Request": "1" },
-						body: JSON.stringify({
-							data: { [field]: blocks },
-							skipRevision: true,
-							...(currentRev ? { _rev: currentRev } : {}),
-						}),
-						keepalive: options?.keepalive ?? false,
+						body: bodyStr,
+						keepalive: useKeepalive,
 					},
 				);
 
@@ -346,6 +416,14 @@ export function InlinePortableTextEditor({
 					);
 					console.error("Save failed:", res.status, failure.code ?? "");
 				}
+			};
+
+			try {
+				if (isKeepaliveFlush) {
+					await performSave(true);
+				} else {
+					await enqueueEntrySave(collection, entryId, () => performSave());
+				}
 			} catch (err) {
 				const errorMessage =
 					err instanceof UnsupportedPortableTextMarksError
@@ -359,8 +437,19 @@ export function InlinePortableTextEditor({
 				);
 				console.error("Save failed:", err);
 			} finally {
-				savingRef.current = false;
+				if (!isKeepaliveFlush) {
+					inFlightDocRef.current = null;
+					inFlightKeepaliveRef.current = false;
+				}
+				if (ownsSavingFlag) savingRef.current = false;
 				settle();
+				if (!isKeepaliveFlush && pendingRetryRef.current) {
+					pendingRetryRef.current = false;
+					const latestDoc = editorRef.current?.state.doc;
+					if (latestDoc && savedDocRef.current && !latestDoc.eq(savedDocRef.current)) {
+						void save();
+					}
+				}
 			}
 		},
 		[collection, entryId, field, getBlocks, loadError],
@@ -368,16 +457,30 @@ export function InlinePortableTextEditor({
 
 	// Flush unsaved edits when the page goes away (browser back/forward,
 	// link click, tab close). The blur handler doesn't cover this: unload
-	// doesn't reliably fire React blur, and a plain fetch started during
-	// unload is cancelled by the navigation — edits were silently lost.
-	// `keepalive` lets the PUT outlive the page.
-	// Caveat: keepalive caps the body at 64KB — a very long document
-	// can still be lost on unload. Upgrade path: debounced autosave
-	// while typing (like the admin editor) so unload flushes are rare.
+	// doesn't reliably fire React blur, and ordinary saves within browser limits
+	// use `keepalive: true` so in-flight blur saves survive without pagehide
+	// firing a duplicate colliding `_rev` PUT.
 	React.useEffect(() => {
 		const flush = () => void save({ keepalive: true });
+		const warnBeforeUnload = (event: BeforeUnloadEvent) => {
+			if (!savingRef.current) return;
+			const doc = editorRef.current?.state.doc;
+			const coveredByInFlightKeepalive = Boolean(
+				inFlightKeepaliveRef.current &&
+				doc &&
+				inFlightDocRef.current &&
+				doc.eq(inFlightDocRef.current),
+			);
+			if (!coveredByInFlightKeepalive) {
+				event.preventDefault();
+			}
+		};
 		window.addEventListener("pagehide", flush);
-		return () => window.removeEventListener("pagehide", flush);
+		window.addEventListener("beforeunload", warnBeforeUnload);
+		return () => {
+			window.removeEventListener("pagehide", flush);
+			window.removeEventListener("beforeunload", warnBeforeUnload);
+		};
 	}, [save]);
 
 	// Create slash commands extension once — uses refs to avoid re-render loop
@@ -552,6 +655,7 @@ export function InlinePortableTextEditor({
 					<InlineBubbleMenu
 						editor={editor}
 						uiRoot={uiRoot}
+						managedHost={managedHost}
 						onImageReplaced={() => void save()}
 						comment={
 							editorialComments.labels
