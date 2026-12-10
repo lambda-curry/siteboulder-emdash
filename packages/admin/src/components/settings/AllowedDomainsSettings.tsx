@@ -324,7 +324,7 @@ export function AllowedDomainsSettings() {
 											<bdi dir="ltr">{domain.domain}</bdi>
 										</div>
 										<div className="text-sm leading-5 text-kumo-subtle">
-											{t`Default role:`} {getRoleLabel(domain.defaultRole)}
+											{t`Default role:`} {getRoleLabel(visitorAuthOnly ? 10 : domain.defaultRole)}
 										</div>
 									</div>
 								</div>

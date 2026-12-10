@@ -39,7 +39,7 @@ import { getIngressContext as virtualGetIngressContext } from "virtual:emdash/vi
 import { after } from "../after.js";
 import { apiError } from "../api/error.js";
 import { stripBasePath } from "../api/public-url.js";
-import { isVisitorAuthActive } from "../auth/visitor-auth.js";
+import { isVisitorAuthActive, isVisitorAuthConfigured } from "../auth/visitor-auth.js";
 import { EmDashConfigurationError } from "../config/errors.js";
 import {
 	createRecorder,
@@ -1455,30 +1455,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
 					}
 				}
 				const t0 = performance.now();
-				const isReservedPath =
-					publicPath.startsWith("/_emdash") ||
-					publicPath === "/siteboulder-cms" ||
-					publicPath.startsWith("/siteboulder-cms/");
-				let response: Response;
-				if (isReservedPath) {
-					try {
-						response = await next();
-					} catch (error) {
-						console.error("[emdash] unhandled reserved route error:", error);
-						response = publicPath.startsWith("/_emdash/api/")
-							? apiError("INTERNAL_ERROR", "Internal server error", 500)
-							: new Response("Internal server error", {
-									status: 500,
-									headers: {
-										"Content-Type": "text/plain; charset=utf-8",
-										"Cache-Control": "private, no-store",
-										"Referrer-Policy": "no-referrer",
-									},
-								});
-					}
-				} else {
-					response = await next();
-				}
+				const response = await next();
 				timings.push({ name: "render", dur: performance.now() - t0, desc: "Page render" });
 				timings.push({ name: "mw", dur: performance.now() - mwStart, desc: "Total middleware" });
 				pushMetricsTimings(timings, metrics);
@@ -1528,6 +1505,17 @@ export const onRequest = defineMiddleware(async (context, next) => {
 	};
 
 	const outer = getRequestContext();
+	const configuredForReservedCatch = isVisitorAuthConfigured(getConfig());
+	const initialIngress = virtualGetIngressContext?.();
+	const initialPublicPath = stripBasePath(url.pathname);
+	const isReservedIngress =
+		Boolean(initialIngress?.isReservedIngress) ||
+		initialPublicPath.startsWith("/_emdash") ||
+		initialPublicPath === "/siteboulder-cms" ||
+		initialPublicPath.startsWith("/siteboulder-cms/") ||
+		initialPublicPath === "/siteboulder-auth" ||
+		initialPublicPath.startsWith("/siteboulder-auth/");
+
 	try {
 		const response = await runWithContext(
 			{
@@ -1537,7 +1525,29 @@ export const onRequest = defineMiddleware(async (context, next) => {
 				metrics,
 				hostWaitUntil: () => localsWaitUntil(locals),
 			},
-			run,
+			async () => {
+				if (configuredForReservedCatch && isReservedIngress) {
+					try {
+						return await run();
+					} catch (error) {
+						console.error("[emdash] unhandled reserved route error:", error);
+						const isApi = (initialIngress?.ingressPath ?? initialPublicPath).startsWith(
+							"/_emdash/api/",
+						);
+						return isApi
+							? apiError("INTERNAL_ERROR", "Internal server error", 500)
+							: new Response("Internal server error", {
+									status: 500,
+									headers: {
+										"Content-Type": "text/plain; charset=utf-8",
+										"Cache-Control": "private, no-store",
+										"Referrer-Policy": "no-referrer",
+									},
+								});
+					}
+				}
+				return run();
+			},
 		);
 		applyBuildValidator(context);
 		keepUnsharedResponsesOutOfRouteCache(context, response);

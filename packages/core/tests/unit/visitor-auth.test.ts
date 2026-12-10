@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+
 import {
 	canSignup,
 	completeInvite,
@@ -8,10 +10,12 @@ import {
 	sendMagicLink,
 } from "@emdash-cms/auth";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
-import type { AstroCookies } from "astro";
+import type { APIContext, AstroConfig, AstroCookies } from "astro";
 import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { createViteConfig } from "../../src/astro/integration/vite-config.js";
+import { POST as postLogout } from "../../src/astro/routes/api/auth/logout.js";
 import { createChallengeStore } from "../../src/auth/challenge-store.js";
 import { getVisitorPasskeyConfig } from "../../src/auth/passkey-config.js";
 import { checkRateLimitWithFallback, getClientIp } from "../../src/auth/rate-limit.js";
@@ -343,5 +347,104 @@ describe("visitor auth core invariants", () => {
 		});
 		expect(allowedMember.status).toBe(200);
 		expect(handlePluginApiRoute).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not charge site-global rate limit when a single client is already rejected by per-IP cap", async () => {
+		const r1 = await checkRateLimitWithFallback(db, "203.0.113.10", "signup", 1, 60, {
+			siteGlobalMax: 2,
+		});
+		expect(r1.allowed).toBe(true);
+
+		// Abusive client floods 5 more requests — all rejected at per-IP cap, zero global charge
+		for (let i = 0; i < 5; i++) {
+			const blocked = await checkRateLimitWithFallback(db, "203.0.113.10", "signup", 1, 60, {
+				siteGlobalMax: 2,
+			});
+			expect(blocked.allowed).toBe(false);
+		}
+
+		// A legitimate second client must still succeed under the site-global cap (2)
+		const otherClient = await checkRateLimitWithFallback(db, "198.51.100.20", "signup", 1, 60, {
+			siteGlobalMax: 2,
+		});
+		expect(otherClient.allowed).toBe(true);
+	});
+
+	it("blocks authored imports of virtual:emdash/visitor-auth and the configured entrypoint in Vite", () => {
+		const viteConfig = createViteConfig(
+			{
+				serializableConfig: {
+					visitorAuth: {
+						entrypoint: "./src/siteboulder/visitor-auth-runtime.ts",
+						publicOrigin: "https://community.siteboulder.com",
+					},
+				} as never,
+				resolvedConfig: {
+					database: { type: "sqlite", entrypoint: "sqlite", config: {} },
+					visitorAuth: {
+						entrypoint: "./src/siteboulder/visitor-auth-runtime.ts",
+						publicOrigin: "https://community.siteboulder.com",
+					},
+				} as never,
+				pluginDescriptors: [],
+				astroConfig: { root: new URL("file:///site/") } as AstroConfig,
+			},
+			"build",
+		);
+		const plugins = (viteConfig.plugins ?? []) as Array<{
+			name?: string;
+			resolveId?: (id: string, importer?: string) => unknown;
+		}>;
+		const emdashPlugin = plugins.find((p) => p?.name === "emdash-virtual-modules");
+		expect(emdashPlugin?.resolveId).toBeTypeOf("function");
+
+		const coreImporter = fileURLToPath(
+			new URL("../../src/astro/middleware/auth.ts", import.meta.url),
+		);
+		expect(emdashPlugin!.resolveId!("virtual:emdash/visitor-auth", coreImporter)).toBe(
+			"\0virtual:emdash/visitor-auth",
+		);
+		expect(() =>
+			emdashPlugin!.resolveId!("virtual:emdash/visitor-auth", "/site/src/pages/index.astro"),
+		).toThrow(/restricted to trusted EmDash core modules/);
+		expect(() =>
+			emdashPlugin!.resolveId!(
+				"../siteboulder/visitor-auth-runtime.ts",
+				"/site/src/pages/index.astro",
+			),
+		).toThrow(/cannot be imported by authored source/);
+		// Trusted worker boundary under src/siteboulder/ is allowed
+		expect(() =>
+			emdashPlugin!.resolveId!(
+				"./visitor-auth-runtime.ts",
+				"/site/src/siteboulder/worker-boundary.ts",
+			),
+		).not.toThrow();
+	});
+
+	it("never accesses Astro's session getter on managed visitor logout and fails closed when hooks are absent", async () => {
+		const sessionGetter = vi.fn(() => ({ destroy: vi.fn() }));
+		const cookieDelete = vi.fn();
+		const context = {
+			url: new URL("https://community.siteboulder.com/_emdash/api/auth/logout"),
+			cookies: { get: vi.fn(), delete: cookieDelete },
+			locals: {
+				emdash: {
+					config: {
+						visitorAuth: {
+							entrypoint: "./src/siteboulder/visitor-auth-runtime.ts",
+							publicOrigin: "https://community.siteboulder.com",
+						},
+					},
+				},
+			},
+		};
+		Object.defineProperty(context, "session", { get: sessionGetter });
+
+		const response = await postLogout(context as unknown as APIContext);
+		expect(sessionGetter).not.toHaveBeenCalled();
+		// In unit test stubs virtualRevokeSession is undefined -> must fail closed 500 without clearing cookie
+		expect(response.status).toBe(500);
+		expect(cookieDelete).not.toHaveBeenCalled();
 	});
 });

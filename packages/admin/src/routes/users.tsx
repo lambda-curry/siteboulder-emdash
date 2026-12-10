@@ -262,6 +262,7 @@ export function UsersPage() {
 				isSending={inviteMutation.isPending}
 				error={inviteMutation.error}
 				inviteUrl={inviteUrl}
+				visitorAuthOnly={manifest?.visitorAuthEnabled === true}
 				onOpenChange={(open) => {
 					setIsInviteOpen(open);
 					if (!open) {

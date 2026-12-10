@@ -102,6 +102,21 @@ export async function checkRateLimitWithFallback(
 	windowSeconds: number,
 	options: { unknownIpMax?: number; siteGlobalMax?: number } = {},
 ): Promise<RateLimitResult> {
+	// Enforce the per-client (or unknown-ip) limit BEFORE charging site-global so a
+	// single abusive client already rejected by its own cap cannot exhaust everyone's quota.
+	let clientResult: RateLimitResult;
+	if (!subject) {
+		clientResult =
+			options.unknownIpMax !== undefined
+				? await checkRateLimit(db, "unknown-ip", endpoint, options.unknownIpMax, windowSeconds)
+				: { allowed: true, count: 0, limit: maxRequests };
+	} else {
+		clientResult = await checkRateLimit(db, subject, endpoint, maxRequests, windowSeconds);
+	}
+	if (!clientResult.allowed) {
+		return clientResult;
+	}
+
 	if (options.siteGlobalMax !== undefined) {
 		const globalResult = await checkRateLimit(
 			db,
@@ -115,14 +130,7 @@ export async function checkRateLimitWithFallback(
 		}
 	}
 
-	if (!subject) {
-		if (options.unknownIpMax !== undefined) {
-			return checkRateLimit(db, "unknown-ip", endpoint, options.unknownIpMax, windowSeconds);
-		}
-		return { allowed: true, count: 0, limit: maxRequests };
-	}
-
-	return checkRateLimit(db, subject, endpoint, maxRequests, windowSeconds);
+	return clientResult;
 }
 
 /**
