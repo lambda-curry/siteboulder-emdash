@@ -651,18 +651,15 @@ describe("visitor auth core invariants", () => {
 			transports: ["internal"],
 		};
 
-		const failingAdapter = {
-			...adapter,
-			deleteUser: vi.fn(async () => {
-				throw new Error("D1 delete unavailable");
-			}),
-		};
+		const failingDeletePending = vi.fn(async () => {
+			throw new Error("D1 delete unavailable");
+		});
 
-		// Both passkey persistence AND compensating deleteUser fail:
+		// Both passkey persistence AND compensating delete fail:
 		await expect(
 			completeVisitorEnrollment({
 				db,
-				adapter: failingAdapter,
+				adapter,
 				token: signupToken,
 				tokenType: "email_verify",
 				name: "Resumable Member",
@@ -670,26 +667,33 @@ describe("visitor auth core invariants", () => {
 				persistPasskey: async () => {
 					throw new Error("D1 credential write failed");
 				},
+				deletePendingUser: failingDeletePending,
 			}),
 		).rejects.toThrow("D1 credential write failed");
-		expect(failingAdapter.deleteUser).toHaveBeenCalledTimes(1);
+		expect(failingDeletePending).toHaveBeenCalledTimes(1);
 
 		// Pending user row cannot authenticate via magic link / session while incomplete
 		const pendingSignupUser = await adapter.getUserByEmail("resumable-signup@example.com");
 		expect(pendingSignupUser).not.toBeNull();
 		expect(await isEligibleVisitorUser(adapter, pendingSignupUser, db)).toBe(false);
 
-		// Retrying with the SAME unspent token succeeds once D1 recovers
-		const completedSignupUser = await completeVisitorEnrollment({
-			db,
-			adapter,
-			token: signupToken,
-			tokenType: "email_verify",
-			name: "Resumable Member",
-			verified: verifiedCred,
+		// --- TOCTOU check: pause cleanupStalePendingVisitorUser after its checks,
+		// let enrollment finish in between, then resume cleanup -> atomic DELETE must NOT
+		// delete the finalized user or its passkey! ---
+		let completedSignupUser!: Awaited<ReturnType<typeof completeVisitorEnrollment>>;
+		await cleanupStalePendingVisitorUser(db, adapter, "resumable-signup@example.com", async () => {
+			completedSignupUser = await completeVisitorEnrollment({
+				db,
+				adapter,
+				token: signupToken,
+				tokenType: "email_verify",
+				name: "Resumable Member",
+				verified: verifiedCred,
+			});
 		});
 		expect(completedSignupUser.id).toBe(pendingSignupUser!.id);
 		expect(completedSignupUser.role).toBe(Role.SUBSCRIBER);
+		expect(await adapter.getUserByEmail("resumable-signup@example.com")).not.toBeNull();
 		expect(await adapter.countCredentialsByUserId(completedSignupUser.id)).toBe(1);
 		expect(await isEligibleVisitorUser(adapter, completedSignupUser, db)).toBe(true);
 
@@ -705,11 +709,8 @@ describe("visitor auth core invariants", () => {
 			}),
 		).rejects.toThrow(/Invalid or expired/);
 
-		// Cleanup must NEVER delete a finalized user
-		await cleanupStalePendingVisitorUser(db, adapter, "resumable-signup@example.com");
-		expect(await adapter.getUserByEmail("resumable-signup@example.com")).not.toBeNull();
-
-		// --- 2. Invite double-failure -> fresh invite succeeds without USER_EXISTS ---
+		// --- 2. Invite double-failure -> fresh invite succeeds, AND failed finalization
+		// marker cleanup never strands the enrolled user ---
 		const admin = await adapter.createUser({
 			email: "admin-inviter@example.com",
 			name: "Admin",
@@ -733,7 +734,7 @@ describe("visitor auth core invariants", () => {
 		await expect(
 			completeVisitorEnrollment({
 				db,
-				adapter: failingAdapter,
+				adapter,
 				token: inviteToken1,
 				tokenType: "invite",
 				name: "Invited Member",
@@ -741,6 +742,7 @@ describe("visitor auth core invariants", () => {
 				persistPasskey: async () => {
 					throw new Error("D1 credential write failed");
 				},
+				deletePendingUser: failingDeletePending,
 			}),
 		).rejects.toThrow("D1 credential write failed");
 
@@ -762,6 +764,9 @@ describe("visitor auth core invariants", () => {
 		);
 		expect(inviteToken2).toBeTruthy();
 
+		// Even if clearing the pending marker throws after credential + token commit,
+		// the enrolled user is NOT stranded: enrollment succeeds, sign-in eligibility is true,
+		// and cleanupStalePendingVisitorUser refuses to delete a user with a passkey.
 		const completedInviteUser = await completeVisitorEnrollment({
 			db,
 			adapter,
@@ -769,9 +774,14 @@ describe("visitor auth core invariants", () => {
 			tokenType: "invite",
 			name: "Invited Member",
 			verified: { ...verifiedCred, credentialId: "cred-invite-2" },
+			clearPendingMarker: async () => {
+				throw new Error("D1 finalization marker clear failed");
+			},
 		});
 		expect(completedInviteUser.role).toBe(Role.SUBSCRIBER);
 		expect(await adapter.countCredentialsByUserId(completedInviteUser.id)).toBe(1);
 		expect(await isEligibleVisitorUser(adapter, completedInviteUser, db)).toBe(true);
+		await cleanupStalePendingVisitorUser(db, adapter, "resumable-invite@example.com");
+		expect(await adapter.getUserByEmail("resumable-invite@example.com")).not.toBeNull();
 	});
 });
