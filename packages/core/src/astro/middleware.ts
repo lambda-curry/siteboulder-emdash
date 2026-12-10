@@ -1013,7 +1013,11 @@ export const onRequest = defineMiddleware(async (context, next) => {
 				cookies,
 				virtualConfig?.sessionCookieName ?? "astro-session",
 			);
+		const isReservedManagedRoute =
+			isVisitorAuthConfigured(config) &&
+			(Boolean(ingress?.isReservedIngress) || isEmDashRoute || isAdminOrCmsPath);
 		const canUseCachedBinding =
+			!isReservedManagedRoute &&
 			!isAuthenticated &&
 			!isWrite &&
 			!playgroundDb &&
@@ -1021,7 +1025,10 @@ export const onRequest = defineMiddleware(async (context, next) => {
 			!hasEditCookie &&
 			!hasPreviewToken;
 
-		if (isAnonymousPublicPage(pageSignals, !!sessionUser || hasVisitorSessionCandidate)) {
+		if (
+			!isReservedManagedRoute &&
+			isAnonymousPublicPage(pageSignals, !!sessionUser || hasVisitorSessionCandidate)
+		) {
 			const timings: Array<{ name: string; dur: number; desc?: string }> = [];
 			const mwStart = performance.now();
 
@@ -1419,10 +1426,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
 				console.error("EmDash middleware error:", error);
 				const configurationError = runtimeConfigurationErrorResponse(error, publicPath);
 				if (configurationError) return configurationError;
-				if (
-					isVisitorAuthConfigured(config) &&
-					(Boolean(ingress?.isReservedIngress) || isEmDashRoute || isAdminOrCmsPath)
-				) {
+				if (isReservedManagedRoute) {
 					throw error;
 				}
 			}
