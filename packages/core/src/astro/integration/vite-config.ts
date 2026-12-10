@@ -165,8 +165,10 @@ function findEmdashCoreRoot(): string {
 		const pkgPath = resolve(dir, "package.json");
 		if (existsSync(pkgPath)) {
 			try {
-				const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown };
-				if (pkg.name === "emdash") return dir;
+				const pkg: unknown = JSON.parse(readFileSync(pkgPath, "utf8"));
+				if (typeof pkg === "object" && pkg !== null && "name" in pkg && pkg.name === "emdash") {
+					return dir;
+				}
 			} catch {
 				// Keep walking if unreadable
 			}
