@@ -34,10 +34,12 @@ import { sandboxedPlugins as virtualSandboxedPlugins } from "virtual:emdash/sand
 import { createScheduler as virtualCreateScheduler } from "virtual:emdash/scheduler";
 // @ts-ignore - virtual module
 import { createStorage as virtualCreateStorage } from "virtual:emdash/storage";
+import { getIngressContext as virtualGetIngressContext } from "virtual:emdash/visitor-auth";
 
 import { after } from "../after.js";
 import { apiError } from "../api/error.js";
 import { stripBasePath } from "../api/public-url.js";
+import { isVisitorAuthActive } from "../auth/visitor-auth.js";
 import { EmDashConfigurationError } from "../config/errors.js";
 import {
 	createRecorder,
@@ -809,20 +811,25 @@ function getPublicPageSignals(context: APIContext) {
 	const { url, cookies } = context;
 	const credentialCookie = externalCredentialCookie();
 	const publicPath = stripBasePath(url.pathname);
+	const ingress = virtualGetIngressContext?.();
 	return {
 		publicPath,
 		isEmDashRoute: publicPath.startsWith("/_emdash"),
 		isPublicRuntimeRoute:
 			PUBLIC_RUNTIME_ROUTES.has(publicPath) || isCollectionSitemapPath(publicPath),
-		hasEditCookie: !context.isPrerendered && cookies.get("emdash-edit-mode")?.value === "true",
-		hasPreviewToken: url.searchParams.has("_preview"),
+		hasEditCookie:
+			Boolean(ingress?.editMode) ||
+			(!context.isPrerendered && cookies.get("emdash-edit-mode")?.value === "true"),
+		hasPreviewToken: Boolean(ingress?.previewToken) || url.searchParams.has("_preview"),
 		hasSessionCookie:
-			!context.isPrerendered &&
-			cookies.get(virtualConfig?.sessionCookieName ?? "astro-session") !== undefined,
+			Boolean(ingress?.visitorSessionId) ||
+			(!context.isPrerendered &&
+				cookies.get(virtualConfig?.sessionCookieName ?? "astro-session") !== undefined),
 		hasExternalCredential:
-			!context.isPrerendered &&
-			credentialCookie !== null &&
-			cookies.get(credentialCookie) !== undefined,
+			Boolean(ingress?.cmsToken || ingress?.cmsAssertion) ||
+			(!context.isPrerendered &&
+				credentialCookie !== null &&
+				cookies.get(credentialCookie) !== undefined),
 		playgroundDb: context.locals.__playgroundDb,
 	};
 }
@@ -849,7 +856,12 @@ function canReuseAnonymousRender(context: APIContext): boolean {
 	if (context.request.method !== original.method) return false;
 	if (context.locals.user || parent.editMode || parent.preview) return false;
 	if (parent.db !== original.db || parent.metrics !== original.metrics) return false;
-	if (context.request.headers.has("authorization")) return false;
+	if (
+		Boolean(virtualGetIngressContext?.()?.authorization) ||
+		context.request.headers.has("authorization")
+	) {
+		return false;
+	}
 	const signals = getPublicPageSignals(context);
 	// A rewrite may have acquired a session cookie since the original anonymous render.
 	if (!isAnonymousPublicPage(signals, signals.hasSessionCookie)) return false;
@@ -921,17 +933,48 @@ export const onRequest = defineMiddleware(async (context, next) => {
 			playgroundDb,
 		} = pageSignals;
 
-		// Read the Astro session user once up-front. Both the anonymous fast path
-		// and the full doInit path need this, and the session store is network-backed
-		// (KV / Durable Object) so we want to avoid re-fetching on the hot path.
-		// Skipped entirely for:
-		//   - prerendered requests (no session at build time)
-		//   - requests without the configured session cookie (no session to look up)
-		// The cookie check matters on Cloudflare Workers, where Astro's session
-		// backend is KV: calling session.get() on every anonymous public request
-		// turns normal traffic into a flood of KV read misses. See #733.
-		const sessionUser =
-			context.isPrerendered || !hasSessionCookie ? null : await resolveSessionUser(context.session);
+		const ingress = virtualGetIngressContext?.();
+		const visitorAuthActive = isVisitorAuthActive(config);
+		const isNativeAdminRequest =
+			!context.isPrerendered &&
+			visitorAuthActive &&
+			request.headers.get("x-siteboulder-native-admin") === "1";
+		const isSubjectExternalMode = externalCredentialCookie() !== null;
+		const hasBearerAuth =
+			!context.isPrerendered &&
+			(ingress?.authorization ?? request.headers.get("authorization") ?? "")
+				.toLowerCase()
+				.startsWith("bearer ");
+		const isAdminOrCmsPath =
+			publicPath.startsWith("/_emdash/admin") ||
+			publicPath.startsWith("/_emdash/api/admin") ||
+			publicPath === "/_emdash/api/snapshot" ||
+			publicPath === "/_emdash/api/mcp" ||
+			publicPath === "/siteboulder-cms" ||
+			publicPath.startsWith("/siteboulder-cms/");
+		// In external subject-identity mode, never touch Astro's session store on
+		// admin/CMS/native-admin/credentialed requests or when visitorAuth is inactive.
+		// When the outer Worker boundary already extracted `visitorSessionId` into ALS,
+		// avoid calling Astro's `context.session` eagerly (auth middleware validates it
+		// directly against primary D1).
+		const shouldReadAstroSession =
+			!context.isPrerendered &&
+			hasSessionCookie &&
+			!ingress?.visitorSessionId &&
+			(!isSubjectExternalMode ||
+				(isVisitorAuthActive(config) &&
+					!isNativeAdminRequest &&
+					!isAdminOrCmsPath &&
+					!pageSignals.hasExternalCredential &&
+					!hasBearerAuth));
+		const sessionUser = shouldReadAstroSession ? await resolveSessionUser(context.session) : null;
+		const hasVisitorSessionCandidate =
+			Boolean(ingress?.visitorSessionId) &&
+			isVisitorAuthActive(config) &&
+			!isNativeAdminRequest &&
+			!isAdminOrCmsPath &&
+			!pageSignals.hasExternalCredential &&
+			!hasBearerAuth;
 
 		// The image endpoint EmDash installed reads media bytes from storage and
 		// nothing else, so it needs neither the setup probe nor runtime init.
@@ -943,29 +986,33 @@ export const onRequest = defineMiddleware(async (context, next) => {
 			// eslint-disable-next-line typescript/no-unsafe-type-assertion -- partial object; the image endpoint reads only storage, the auth middleware db
 			const imageLocals = { storage: imageStorage } as EmDashHandlers;
 			locals.emdash = imageLocals;
-			return runImageRequest(config, context, imageLocals, !!sessionUser, metrics, next);
+			return runImageRequest(
+				config,
+				context,
+				imageLocals,
+				!!sessionUser || hasVisitorSessionCandidate,
+				metrics,
+				next,
+			);
 		}
 
-		// Credentialed API requests (API tokens `ec_pat_*`, OAuth tokens
-		// `ec_oat_*`, and other Bearer credentials) carry no `astro-session`
-		// cookie, so `sessionUser` is null for them -- yet they still expect
-		// read-your-writes. The auth middleware that resolves the token runs
-		// *after* this one, so `locals.user` isn't populated here; detect the
-		// credential directly on the request. Request-scoped adapters use this to
-		// keep such requests on the primary/uncached connection (not a lagging
-		// read replica or the Hyperdrive query cache).
-		const hasBearerAuth =
-			!context.isPrerendered &&
-			(request.headers.get("authorization") ?? "").toLowerCase().startsWith("bearer ");
 		const isWrite = request.method !== "GET" && request.method !== "HEAD";
-		// A subject-mode credential is verified later by the auth middleware; until
-		// then it is treated like a session, so a possible editor reads the primary.
-		const isAuthenticated = !!sessionUser || hasBearerAuth || pageSignals.hasExternalCredential;
+		// A subject-mode credential or visitor session candidate is verified later by
+		// the auth middleware; until then it steers connection routing to primary DB.
+		const isAuthenticated =
+			!!sessionUser ||
+			hasVisitorSessionCandidate ||
+			hasBearerAuth ||
+			pageSignals.hasExternalCredential;
 		// The Bearer header and external credential cookie are unverified here and
 		// only steer connection routing. Per-request state that commit() returns to
 		// the client is only for callers the auth middleware resolved into `locals.user`.
 		const endedAuthenticated = () =>
-			requestEndedAuthenticated(!!sessionUser || !!locals.user, cookies);
+			requestEndedAuthenticated(
+				!!sessionUser || !!locals.user,
+				cookies,
+				virtualConfig?.sessionCookieName ?? "astro-session",
+			);
 		const canUseCachedBinding =
 			!isAuthenticated &&
 			!isWrite &&
@@ -974,7 +1021,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
 			!hasEditCookie &&
 			!hasPreviewToken;
 
-		if (isAnonymousPublicPage(pageSignals, !!sessionUser)) {
+		if (isAnonymousPublicPage(pageSignals, !!sessionUser || hasVisitorSessionCandidate)) {
 			const timings: Array<{ name: string; dur: number; desc?: string }> = [];
 			const mwStart = performance.now();
 
@@ -1408,7 +1455,30 @@ export const onRequest = defineMiddleware(async (context, next) => {
 					}
 				}
 				const t0 = performance.now();
-				const response = await next();
+				const isReservedPath =
+					publicPath.startsWith("/_emdash") ||
+					publicPath === "/siteboulder-cms" ||
+					publicPath.startsWith("/siteboulder-cms/");
+				let response: Response;
+				if (isReservedPath) {
+					try {
+						response = await next();
+					} catch (error) {
+						console.error("[emdash] unhandled reserved route error:", error);
+						response = publicPath.startsWith("/_emdash/api/")
+							? apiError("INTERNAL_ERROR", "Internal server error", 500)
+							: new Response("Internal server error", {
+									status: 500,
+									headers: {
+										"Content-Type": "text/plain; charset=utf-8",
+										"Cache-Control": "private, no-store",
+										"Referrer-Policy": "no-referrer",
+									},
+								});
+					}
+				} else {
+					response = await next();
+				}
 				timings.push({ name: "render", dur: performance.now() - t0, desc: "Page render" });
 				timings.push({ name: "mw", dur: performance.now() - mwStart, desc: "Total middleware" });
 				pushMetricsTimings(timings, metrics);

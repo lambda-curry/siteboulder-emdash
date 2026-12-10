@@ -52,6 +52,7 @@ import {
 	hasUserDefinedPublicRoute,
 	injectCoreRoutes,
 	injectBuiltinAuthRoutes,
+	injectVisitorAuthRoutes,
 	injectAuthProviderRoutes,
 	injectMcpRoute,
 } from "./routes.js";
@@ -207,6 +208,7 @@ export function buildSerializableConfig(resolvedConfig: EmDashConfig): Record<st
 		storage: resolvedConfig.storage,
 		auth: resolvedConfig.auth,
 		authProviders: resolvedConfig.authProviders,
+		visitorAuth: resolvedConfig.visitorAuth,
 		marketplace: resolvedConfig.marketplace,
 		hostPlugins: resolvedConfig.hostPlugins,
 		registry: resolvedConfig.registry,
@@ -788,9 +790,13 @@ export function emdash(config: EmDashConfig = {}): AstroIntegration {
 					injectAuthProviderRoutes(injectRoute, resolvedConfig.authProviders);
 				}
 
-				// Inject passkey/oauth/magic-link routes unless transparent external auth is active
+				// Inject passkey/oauth/magic-link routes unless transparent external auth is active.
+				// When external auth coexists with managed visitorAuth, inject only the exact
+				// visitor-auth and admin allowed-domains routes.
 				if (!useExternalAuth) {
 					injectBuiltinAuthRoutes(injectRoute);
+				} else if (resolvedConfig.visitorAuth?.entrypoint) {
+					injectVisitorAuthRoutes(injectRoute);
 				}
 
 				// Inject MCP endpoint (always on — bearer-token-only, no cost if unused)

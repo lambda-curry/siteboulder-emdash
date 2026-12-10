@@ -14,6 +14,10 @@ export const prerender = false;
 import { getMagicLinkEmailStrings } from "@emdash-cms/admin/locales/emails";
 import { sendMagicLink, type MagicLinkConfig } from "@emdash-cms/auth";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
+import {
+	getAuthMailGrant as virtualGetAuthMailGrant,
+	sendAuthEmail as virtualSendAuthEmail,
+} from "virtual:emdash/visitor-auth";
 
 import { resolveEmailLocale } from "#api/email-locale.js";
 import { apiError, apiSuccess } from "#api/error.js";
@@ -21,8 +25,15 @@ import { isParseError, parseBody } from "#api/parse.js";
 import { magicLinkSendBody } from "#api/schemas.js";
 import { resolveSiteTitle } from "#api/site-title.js";
 import { getSiteBaseUrl } from "#api/site-url.js";
-import { checkRateLimit, getClientNetwork } from "#auth/rate-limit.js";
+import { checkRateLimit, checkRateLimitWithFallback, getClientNetwork } from "#auth/rate-limit.js";
 import { getTrustedProxyHeaders } from "#auth/trusted-proxy.js";
+import {
+	getAuthoritativeClientIpHeaders,
+	isEligibleVisitorUser,
+	isVisitorAuthActive,
+	isVisitorAuthConfigured,
+	visitorAuthUnavailableError,
+} from "#auth/visitor-auth.js";
 import { OptionsRepository } from "#db/repositories/options.js";
 
 import { after, canRunAfterResponse } from "../../../../../after.js";
@@ -34,6 +45,16 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);
 	}
 
+	const visitorAuth = isVisitorAuthConfigured(emdash.config);
+	if (visitorAuth && !isVisitorAuthActive(emdash.config)) {
+		return visitorAuthUnavailableError();
+	}
+
+	// Capture the short-lived auth-mail grant synchronously BEFORE any deferral.
+	const mailGrant = visitorAuth
+		? (virtualGetAuthMailGrant?.("/_emdash/api/auth/magic-link/send") ?? null)
+		: null;
+
 	try {
 		// Parse request body first — avoids consuming rate limit slots on
 		// malformed requests and normalizes timing between rate-limited
@@ -42,8 +63,17 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		if (isParseError(body)) return body;
 
 		// Rate limit: 3 requests per 300 seconds (5 minutes) per IP
-		const client = getClientNetwork(request, getTrustedProxyHeaders(emdash.config));
-		const rateLimit = await checkRateLimit(emdash.db, client, "magic-link/send", 3, 300);
+		const client = getClientNetwork(
+			request,
+			getTrustedProxyHeaders(emdash.config),
+			getAuthoritativeClientIpHeaders(emdash.config),
+		);
+		const rateLimit = visitorAuth
+			? await checkRateLimitWithFallback(emdash.db, client, "magic-link/send", 3, 300, {
+					unknownIpMax: 3,
+					siteGlobalMax: 30,
+				})
+			: await checkRateLimit(emdash.db, client, "magic-link/send", 3, 300);
 		if (!rateLimit.allowed) {
 			// Return success-shaped response to avoid revealing rate limit
 			// (which could leak information about email enumeration attempts)
@@ -53,8 +83,16 @@ export const POST: APIRoute = async ({ request, locals }) => {
 			});
 		}
 
-		// Check if email pipeline is available
-		if (!emdash.email?.isAvailable()) {
+		// Check if email delivery is available
+		if (visitorAuth) {
+			if (!mailGrant || typeof virtualSendAuthEmail !== "function") {
+				return apiError(
+					"EMAIL_NOT_CONFIGURED",
+					"Email is not configured. Magic link authentication requires an email provider.",
+					503,
+				);
+			}
+		} else if (!emdash.email?.isAvailable()) {
 			return apiError(
 				"EMAIL_NOT_CONFIGURED",
 				"Email is not configured. Magic link authentication requires an email provider.",
@@ -64,7 +102,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
 		// Build magic link config using the configured site URL, stored option as fallback (not request Host header)
 		const options = new OptionsRepository(emdash.db);
-		const baseUrl = await getSiteBaseUrl(emdash.db, request, emdash.config);
+		const baseUrl = visitorAuth
+			? emdash.config.visitorAuth!.publicOrigin!
+			: await getSiteBaseUrl(emdash.db, request, emdash.config);
 		const siteOptions = await options.getMany<string>([
 			"site:title",
 			"emdash:site_title",
@@ -81,16 +121,25 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		// an account (only then are a token and email created). Hosts that may
 		// stop the process after the response send inline behind a pause.
 		const deferred = await canRunAfterResponse();
-		const config: MagicLinkConfig = {
-			baseUrl,
-			siteName,
-			email: (message) => emdash.email!.send(message, "system"),
-			emailStrings: await getMagicLinkEmailStrings(emailLocale, siteName),
-			emailLocale,
-			delayWhenUnsent: !deferred,
-		};
-
 		const adapter = createKyselyAdapter(emdash.db);
+		const config: MagicLinkConfig = visitorAuth
+			? {
+					baseUrl,
+					siteName,
+					emailLocale,
+					isUserEligible: (candidate) => isEligibleVisitorUser(adapter, candidate),
+					sendStructuredEmail: (payload) => virtualSendAuthEmail!(payload, mailGrant!),
+					delayWhenUnsent: !deferred,
+				}
+			: {
+					baseUrl,
+					siteName,
+					email: (message) => emdash.email!.send(message, "system"),
+					emailStrings: await getMagicLinkEmailStrings(emailLocale, siteName),
+					emailLocale,
+					delayWhenUnsent: !deferred,
+				};
+
 		const email = body.email.toLowerCase();
 		if (deferred) {
 			after(async () => {

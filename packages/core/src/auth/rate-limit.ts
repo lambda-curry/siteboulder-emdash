@@ -94,6 +94,37 @@ export async function checkRateLimit(
 	};
 }
 
+export async function checkRateLimitWithFallback(
+	db: Kysely<Database>,
+	subject: string | null,
+	endpoint: string,
+	maxRequests: number,
+	windowSeconds: number,
+	options: { unknownIpMax?: number; siteGlobalMax?: number } = {},
+): Promise<RateLimitResult> {
+	if (options.siteGlobalMax !== undefined) {
+		const globalResult = await checkRateLimit(
+			db,
+			"site-global",
+			endpoint,
+			options.siteGlobalMax,
+			windowSeconds,
+		);
+		if (!globalResult.allowed) {
+			return globalResult;
+		}
+	}
+
+	if (!subject) {
+		if (options.unknownIpMax !== undefined) {
+			return checkRateLimit(db, "unknown-ip", endpoint, options.unknownIpMax, windowSeconds);
+		}
+		return { allowed: true, count: 0, limit: maxRequests };
+	}
+
+	return checkRateLimit(db, subject, endpoint, maxRequests, windowSeconds);
+}
+
 /**
  * Build a 429 Too Many Requests response with standard headers.
  */
@@ -107,26 +138,31 @@ export function rateLimitResponse(retryAfterSeconds: number): Response {
  * Extract client IP from a Request.
  *
  * Resolution order:
+ * 0. Authoritative proxy headers (when explicitly configured for trusted
+ *    Worker-to-Worker hops where `cf-connecting-ip` may be absent or reflect an
+ *    internal hop) — checked BEFORE Cloudflare headers.
  * 1. `CF-Connecting-IP` — trusted only when the Cloudflare `cf` object is
  *    present. CF edge overwrites any client-supplied value, so this is the
- *    cryptographically trustworthy path on Workers. Operator-declared
- *    trusted headers cannot override it.
+ *    cryptographically trustworthy path on Workers.
  * 2. `X-Forwarded-For` (first entry) — trusted only when the `cf` object
  *    is present (CF sets this reliably).
  * 3. Operator-declared trusted proxy headers (ordered list) — used as a
  *    fallback for non-CF deployments behind a reverse proxy the operator
- *    controls. Also applies as a fill-in on CF when the CF headers are
- *    absent (e.g. internal cron handlers).
- * 4. `null` — no trusted IP available. Callers must handle this gracefully
- *    (e.g. skip rate limiting).
- *
- * Pass `trustedHeaders` from `getTrustedProxyHeaders(emdash.config)` so
- * self-hosted non-CF deployments can opt into reading a specific header.
- *
- * Aligned with `extractRequestMeta` in `plugins/request-meta.ts`.
+ *    controls.
+ * 4. `null` — no trusted IP available.
  */
-export function getClientIp(request: Request, trustedHeaders: string[] = []): string | null {
+export function getClientIp(
+	request: Request,
+	trustedHeaders: string[] = [],
+	authoritativeHeaders: string[] = [],
+): string | null {
 	const headers = request.headers;
+
+	for (const name of authoritativeHeaders) {
+		const value = readIpFromHeader(headers, name);
+		if (value) return value;
+	}
+
 	// eslint-disable-next-line typescript/no-unsafe-type-assertion -- CF Workers runtime shape
 	const cf = (request as unknown as { cf?: Record<string, unknown> }).cf;
 
@@ -176,8 +212,12 @@ export function clientNetwork(ip: string): string {
  * Rate limit subject for the client that sent a request: `getClientIp`
  * reduced by `clientNetwork`, or `null` when no trusted IP is available.
  */
-export function getClientNetwork(request: Request, trustedHeaders: string[] = []): string | null {
-	const ip = getClientIp(request, trustedHeaders);
+export function getClientNetwork(
+	request: Request,
+	trustedHeaders: string[] = [],
+	authoritativeHeaders: string[] = [],
+): string | null {
+	const ip = getClientIp(request, trustedHeaders, authoritativeHeaders);
 	return ip === null ? null : clientNetwork(ip);
 }
 

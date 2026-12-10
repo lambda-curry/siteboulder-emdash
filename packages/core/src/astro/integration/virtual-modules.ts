@@ -52,6 +52,9 @@ export const RESOLVED_VIRTUAL_SANDBOXED_PLUGINS_ID = "\0" + VIRTUAL_SANDBOXED_PL
 export const VIRTUAL_AUTH_ID = "virtual:emdash/auth";
 export const RESOLVED_VIRTUAL_AUTH_ID = "\0" + VIRTUAL_AUTH_ID;
 
+export const VIRTUAL_VISITOR_AUTH_ID = "virtual:emdash/visitor-auth";
+export const RESOLVED_VIRTUAL_VISITOR_AUTH_ID = "\0" + VIRTUAL_VISITOR_AUTH_ID;
+
 export const VIRTUAL_AUTH_PROVIDERS_ID = "virtual:emdash/auth-providers";
 export const RESOLVED_VIRTUAL_AUTH_PROVIDERS_ID = "\0" + VIRTUAL_AUTH_PROVIDERS_ID;
 
@@ -204,6 +207,40 @@ export function generateAuthModule(authEntrypoint?: string): string {
 	return `
 import { authenticate as _authenticate } from "${authEntrypoint}";
 export const authenticate = _authenticate;
+`;
+}
+
+/**
+ * Generates the visitor-auth runtime virtual module.
+ * Statically imports trusted visitor-auth hooks when configured, or exports
+ * undefined stubs when visitor auth is not enabled.
+ */
+export function generateVisitorAuthModule(visitorAuthEntrypoint?: string): string {
+	if (!visitorAuthEntrypoint) {
+		return [
+			`export const sendAuthEmail = undefined;`,
+			`export const getAuthMailGrant = undefined;`,
+			`export const getIngressContext = undefined;`,
+			`export const getVisualActionToken = undefined;`,
+			`export const getQueryToken = undefined;`,
+			`export const consumeAuthPostBody = undefined;`,
+			`export const readSessionUserId = undefined;`,
+			`export const persistSession = undefined;`,
+			`export const revokeSession = undefined;`,
+		].join("\n");
+	}
+	return `
+export {
+	sendAuthEmail,
+	getAuthMailGrant,
+	getIngressContext,
+	getVisualActionToken,
+	getQueryToken,
+	consumeAuthPostBody,
+	readSessionUserId,
+	persistSession,
+	revokeSession,
+} from ${JSON.stringify(visitorAuthEntrypoint)};
 `;
 }
 

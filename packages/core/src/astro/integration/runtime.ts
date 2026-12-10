@@ -10,6 +10,7 @@
 import type { ManifestHookEntry, ManifestRouteEntry } from "@emdash-cms/plugin-types";
 
 import type { AuthDescriptor, AuthProviderDescriptor } from "../../auth/types.js";
+import type { VisitorAuthConfig } from "../../auth/visitor-auth.js";
 import type { RuntimeMigrationConfig } from "../../database/migrations/policy.js";
 import type { DatabaseDescriptor } from "../../db/adapters.js";
 import type { MediaProviderDescriptor } from "../../media/types.js";
@@ -760,6 +761,13 @@ export interface EmDashConfig {
 	 * `astro:config:setup` hook (not authored by the user).
 	 */
 	robotsTxtOverridden?: boolean;
+
+	/**
+	 * Optional managed visitor-authentication seam coexisting with external
+	 * subject-mode CMS SSO. JSON-serializable descriptor pointing to a static
+	 * runtime module imported via `virtual:emdash/visitor-auth`.
+	 */
+	visitorAuth?: VisitorAuthConfig;
 }
 
 const STORED_CONFIG_KEY = Symbol.for("emdash:stored-config");

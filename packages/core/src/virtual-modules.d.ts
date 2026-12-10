@@ -152,6 +152,22 @@ declare module "virtual:emdash/auth" {
 	export const authenticate: ((request: Request, config: unknown) => Promise<AuthResult>) | null;
 }
 
+declare module "virtual:emdash/visitor-auth" {
+	import type { VisitorAuthEmailPayload, VisitorAuthIngressContext } from "./auth/visitor-auth.js";
+
+	export const sendAuthEmail:
+		| ((payload: VisitorAuthEmailPayload, grant: string) => Promise<void>)
+		| undefined;
+	export const getAuthMailGrant: ((expectedPath: string) => string | null) | undefined;
+	export const getIngressContext: (() => VisitorAuthIngressContext | undefined) | undefined;
+	export const getVisualActionToken: ((expectedPath: string) => string | null) | undefined;
+	export const getQueryToken: ((expectedPath: string) => string | null) | undefined;
+	export const consumeAuthPostBody: ((expectedPath: string) => string | null) | undefined;
+	export const readSessionUserId: ((sessionId: string) => Promise<string | null>) | undefined;
+	export const persistSession: ((sessionId: string, userId: string) => Promise<void>) | undefined;
+	export const revokeSession: ((sessionId: string) => Promise<void>) | undefined;
+}
+
 declare module "virtual:emdash/plugins" {
 	import type { ResolvedPlugin } from "./plugins/types.js";
 

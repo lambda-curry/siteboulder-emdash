@@ -11,16 +11,26 @@ import type { APIRoute } from "astro";
 
 export const prerender = false;
 
-import { requestSignup, type SignupConfig } from "@emdash-cms/auth";
+import { requestSignup, Role, type SignupConfig } from "@emdash-cms/auth";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
+import {
+	getAuthMailGrant as virtualGetAuthMailGrant,
+	sendAuthEmail as virtualSendAuthEmail,
+} from "virtual:emdash/visitor-auth";
 
 import { apiError, apiSuccess } from "#api/error.js";
 import { isParseError, parseBody } from "#api/parse.js";
 import { signupRequestBody } from "#api/schemas.js";
 import { getSiteTitle } from "#api/site-title.js";
 import { getSiteBaseUrl } from "#api/site-url.js";
-import { checkRateLimit, getClientNetwork } from "#auth/rate-limit.js";
+import { checkRateLimit, checkRateLimitWithFallback, getClientNetwork } from "#auth/rate-limit.js";
 import { getTrustedProxyHeaders } from "#auth/trusted-proxy.js";
+import {
+	getAuthoritativeClientIpHeaders,
+	isVisitorAuthActive,
+	isVisitorAuthConfigured,
+	visitorAuthUnavailableError,
+} from "#auth/visitor-auth.js";
 import { OptionsRepository } from "#db/repositories/options.js";
 
 import { after, canRunAfterResponse } from "../../../../../after.js";
@@ -40,8 +50,26 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);
 	}
 
-	// Check if email pipeline is available
-	if (!emdash.email?.isAvailable()) {
+	const visitorAuth = isVisitorAuthConfigured(emdash.config);
+	if (visitorAuth && !isVisitorAuthActive(emdash.config)) {
+		return visitorAuthUnavailableError();
+	}
+
+	// Capture the short-lived auth-mail grant synchronously BEFORE any deferral.
+	const mailGrant = visitorAuth
+		? (virtualGetAuthMailGrant?.("/_emdash/api/auth/signup/request") ?? null)
+		: null;
+
+	// Check if email delivery is available
+	if (visitorAuth) {
+		if (!mailGrant || typeof virtualSendAuthEmail !== "function") {
+			return apiError(
+				"EMAIL_NOT_CONFIGURED",
+				"Email not configured. Self-signup is unavailable.",
+				503,
+			);
+		}
+	} else if (!emdash.email?.isAvailable()) {
 		return apiError(
 			"EMAIL_NOT_CONFIGURED",
 			"Email not configured. Self-signup is unavailable.",
@@ -57,8 +85,17 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		if (isParseError(body)) return body;
 
 		// Rate limit: 3 requests per 300 seconds per IP. Matches magic-link/send.
-		const client = getClientNetwork(request, getTrustedProxyHeaders(emdash.config));
-		const rateLimit = await checkRateLimit(emdash.db, client, "signup/request", 3, 300);
+		const client = getClientNetwork(
+			request,
+			getTrustedProxyHeaders(emdash.config),
+			getAuthoritativeClientIpHeaders(emdash.config),
+		);
+		const rateLimit = visitorAuth
+			? await checkRateLimitWithFallback(emdash.db, client, "signup/request", 3, 300, {
+					unknownIpMax: 3,
+					siteGlobalMax: 30,
+				})
+			: await checkRateLimit(emdash.db, client, "signup/request", 3, 300);
 		if (!rateLimit.allowed) {
 			// Return success-shaped response to avoid revealing rate limiting
 			// (and by extension, the fact that the caller is probing).
@@ -72,19 +109,30 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		const siteName = (await getSiteTitle(options)) || "EmDash";
 
 		// Use the configured site URL (stored option as fallback) to prevent Host header spoofing in signup emails
-		const baseUrl = await getSiteBaseUrl(emdash.db, request, emdash.config);
+		const baseUrl = visitorAuth
+			? emdash.config.visitorAuth!.publicOrigin!
+			: await getSiteBaseUrl(emdash.db, request, emdash.config);
 
 		// requestSignup() does the existing-user and allowed-domain checks and
 		// sends nothing when either fails. Deferred, the response time doesn't
 		// depend on their outcome. Hosts that may stop the process after the
 		// response send inline behind a pause.
 		const deferred = await canRunAfterResponse();
-		const config: SignupConfig = {
-			baseUrl,
-			siteName,
-			email: (message) => emdash.email!.send(message, "system"),
-			delayWhenUnsent: !deferred,
-		};
+		const config: SignupConfig = visitorAuth
+			? {
+					baseUrl,
+					siteName,
+					allowWildcard: true,
+					maxRole: Role.SUBSCRIBER,
+					sendStructuredEmail: (payload) => virtualSendAuthEmail!(payload, mailGrant!),
+					delayWhenUnsent: !deferred,
+				}
+			: {
+					baseUrl,
+					siteName,
+					email: (message) => emdash.email!.send(message, "system"),
+					delayWhenUnsent: !deferred,
+				};
 		const email = body.email.toLowerCase().trim();
 		if (deferred) {
 			after(async () => {

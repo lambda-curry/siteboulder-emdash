@@ -1,4 +1,5 @@
 import type { APIRoute } from "astro";
+import { getVisualActionToken as virtualGetVisualActionToken } from "virtual:emdash/visitor-auth";
 
 import { apiError, apiSuccess } from "#api/error.js";
 import { resolveSecretsCached } from "#config/secrets.js";
@@ -16,7 +17,9 @@ export const POST: APIRoute = async ({ locals, request }) => {
 	if (!emdash?.db) return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);
 	if (!user) return apiError("UNAUTHORIZED", "Authentication required", 401);
 
-	const token = request.headers.get("x-emdash-visual-action");
+	const token =
+		virtualGetVisualActionToken?.("/_emdash/api/visual-editing/action-token") ??
+		request.headers.get("x-emdash-visual-action");
 	if (!token) {
 		return apiError(VISUAL_ACTION_TOKEN_INVALID, "Visual editing action token is required", 403);
 	}

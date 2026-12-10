@@ -16,6 +16,10 @@ export const prerender = false;
 import { getInviteEmailStrings } from "@emdash-cms/admin/locales/emails";
 import { createInvite, InviteError, Role } from "@emdash-cms/auth";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
+import {
+	getAuthMailGrant as virtualGetAuthMailGrant,
+	sendAuthEmail as virtualSendAuthEmail,
+} from "virtual:emdash/visitor-auth";
 
 import { resolveEmailLocale } from "#api/email-locale.js";
 import { apiError, apiSuccess, handleError } from "#api/error.js";
@@ -23,6 +27,11 @@ import { isParseError, parseBody } from "#api/parse.js";
 import { inviteCreateBody } from "#api/schemas.js";
 import { resolveSiteTitle } from "#api/site-title.js";
 import { getSiteBaseUrl } from "#api/site-url.js";
+import {
+	isVisitorAuthActive,
+	isVisitorAuthConfigured,
+	visitorAuthUnavailableError,
+} from "#auth/visitor-auth.js";
 import { OptionsRepository } from "#db/repositories/options.js";
 
 export const POST: APIRoute = async ({ request, locals }) => {
@@ -36,14 +45,26 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		return apiError("FORBIDDEN", "Admin privileges required", 403);
 	}
 
+	const visitorAuth = isVisitorAuthConfigured(emdash.config);
+	if (visitorAuth && !isVisitorAuthActive(emdash.config)) {
+		return visitorAuthUnavailableError();
+	}
+
 	const adapter = createKyselyAdapter(emdash.db);
 
 	try {
 		const body = await parseBody(request, inviteCreateBody);
 		if (isParseError(body)) return body;
 
-		// Default to AUTHOR role if not specified (Zod validates the level)
-		const role = body.role ?? Role.AUTHOR;
+		if (visitorAuth && body.role !== undefined && body.role > Role.SUBSCRIBER) {
+			return apiError(
+				"FORBIDDEN_ROLE",
+				"Site visitor invites are restricted to the Subscriber role",
+				400,
+			);
+		}
+		// Default to SUBSCRIBER under visitorAuth, AUTHOR in standard passkey mode
+		const role = visitorAuth ? Role.SUBSCRIBER : (body.role ?? Role.AUTHOR);
 
 		// Get site config for invite email
 		const options = new OptionsRepository(emdash.db);
@@ -55,6 +76,49 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		const siteName =
 			resolveSiteTitle(siteOptions.get("site:title"), siteOptions.get("emdash:site_title")) ||
 			"EmDash";
+
+		if (visitorAuth) {
+			const mailGrant = virtualGetAuthMailGrant?.("/_emdash/api/auth/invite") ?? null;
+			const publicOrigin = emdash.config.visitorAuth!.publicOrigin!;
+			const emailLocale = resolveEmailLocale(siteOptions.get("emdash:locale"), request);
+			const canSendManaged = Boolean(mailGrant && typeof virtualSendAuthEmail === "function");
+
+			const result = await createInvite(
+				{
+					baseUrl: publicOrigin,
+					siteName,
+					emailLocale,
+					sendStructuredEmail: canSendManaged
+						? (payload) => virtualSendAuthEmail!(payload, mailGrant!)
+						: undefined,
+				},
+				adapter,
+				body.email,
+				Role.SUBSCRIBER,
+				user.id,
+			);
+
+			if (canSendManaged) {
+				return apiSuccess({
+					success: true,
+					message: `Invite sent to ${body.email}`,
+				});
+			}
+
+			const landingPath =
+				emdash.config.visitorAuth?.landingPaths?.invite || "/siteboulder-auth/invite";
+			const inviteUrl = new URL(landingPath, publicOrigin);
+			const inviteToken = new URL(result.url).searchParams.get("token");
+			if (inviteToken) inviteUrl.searchParams.set("token", inviteToken);
+			return apiSuccess(
+				{
+					success: true,
+					message: "Invite created. Managed email is unavailable — share the link manually.",
+					inviteUrl: inviteUrl.toString(),
+				},
+				200,
+			);
+		}
 
 		// Use the configured site URL (stored option as fallback) to prevent Host header spoofing in invite emails
 		const baseUrl = await getSiteBaseUrl(emdash.db, request, emdash.config);

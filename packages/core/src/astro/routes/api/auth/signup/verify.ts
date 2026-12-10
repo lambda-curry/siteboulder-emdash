@@ -9,10 +9,16 @@ import type { APIRoute } from "astro";
 
 export const prerender = false;
 
-import { validateSignupToken, SignupError, roleFromLevel } from "@emdash-cms/auth";
+import { canSignup, Role, validateSignupToken, SignupError, roleFromLevel } from "@emdash-cms/auth";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
+import { getQueryToken as virtualGetQueryToken } from "virtual:emdash/visitor-auth";
 
 import { apiError, apiSuccess, handleError } from "#api/error.js";
+import {
+	isVisitorAuthActive,
+	isVisitorAuthConfigured,
+	visitorAuthUnavailableError,
+} from "#auth/visitor-auth.js";
 
 export const GET: APIRoute = async ({ url, locals }) => {
 	const { emdash } = locals;
@@ -21,7 +27,13 @@ export const GET: APIRoute = async ({ url, locals }) => {
 		return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);
 	}
 
-	const token = url.searchParams.get("token");
+	const visitorAuth = isVisitorAuthConfigured(emdash.config);
+	if (visitorAuth && !isVisitorAuthActive(emdash.config)) {
+		return visitorAuthUnavailableError();
+	}
+
+	const token =
+		virtualGetQueryToken?.("/_emdash/api/auth/signup/verify") ?? url.searchParams.get("token");
 
 	if (!token) {
 		return apiError("MISSING_PARAM", "Token is required", 400);
@@ -31,11 +43,26 @@ export const GET: APIRoute = async ({ url, locals }) => {
 		const adapter = createKyselyAdapter(emdash.db);
 		const result = await validateSignupToken(adapter, token);
 
+		if (visitorAuth) {
+			const policy = await canSignup(adapter, result.email, {
+				allowWildcard: true,
+				maxRole: Role.SUBSCRIBER,
+			});
+			if (!policy) {
+				return apiError(
+					"DOMAIN_NOT_ALLOWED",
+					"Self-signup is no longer enabled for this email",
+					403,
+				);
+			}
+		}
+
+		const role = visitorAuth ? Role.SUBSCRIBER : result.role;
 		return apiSuccess({
 			success: true,
 			email: result.email,
-			role: result.role,
-			roleName: roleFromLevel(result.role),
+			role,
+			roleName: roleFromLevel(role),
 		});
 	} catch (error) {
 		if (error instanceof SignupError) {

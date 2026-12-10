@@ -56,11 +56,22 @@ export interface InviteEmailStrings {
 	expiryNote: string;
 }
 
+export interface StructuredInviteEmailPayload {
+	kind: "invite";
+	to: string;
+	token: string;
+	siteName: string;
+	locale?: string;
+	expiresInMinutes: number;
+}
+
 export interface InviteConfig {
 	baseUrl: string;
 	siteName: string;
 	/** Optional email sender. When omitted, invite URL is returned without sending. */
 	email?: EmailSendFn;
+	/** Optional trusted structured email sender (bypasses plugin email pipeline). */
+	sendStructuredEmail?: (payload: StructuredInviteEmailPayload) => Promise<void>;
 	/** Optional localized email copy. English when omitted. */
 	emailStrings?: InviteEmailStrings;
 	/** Optional BCP 47 locale of the copy; sets lang/dir on the email HTML for RTL. */
@@ -75,20 +86,13 @@ export interface InviteTokenResult {
 	email: string;
 }
 
-/**
- * Create an invite token and URL without sending email.
- *
- * Validates the user doesn't already exist, generates a token, stores it,
- * and returns the invite URL. Callers decide whether to send email or
- * display the URL as a copy-link fallback.
- */
-export async function createInviteToken(
+async function createInviteTokenInternal(
 	config: Pick<InviteConfig, "baseUrl">,
 	adapter: AuthAdapter,
 	email: string,
 	role: RoleLevel,
 	invitedBy: string,
-): Promise<InviteTokenResult> {
+): Promise<InviteTokenResult & { token: string }> {
 	// Check if user already exists
 	const existing = await adapter.getUserByEmail(email);
 	if (existing) {
@@ -112,7 +116,31 @@ export async function createInviteToken(
 	// The admin SPA handles token validation and passkey registration.
 	const url = new URL(`${config.baseUrl}/admin/invite/accept`);
 	url.searchParams.set("token", token);
-	return { url: url.toString(), email };
+	return { url: url.toString(), email, token };
+}
+
+/**
+ * Create an invite token and URL without sending email.
+ *
+ * Validates the user doesn't already exist, generates a token, stores it,
+ * and returns the invite URL. Callers decide whether to send email or
+ * display the URL as a copy-link fallback.
+ */
+export async function createInviteToken(
+	config: Pick<InviteConfig, "baseUrl">,
+	adapter: AuthAdapter,
+	email: string,
+	role: RoleLevel,
+	invitedBy: string,
+): Promise<InviteTokenResult> {
+	const { url, email: inviteEmail } = await createInviteTokenInternal(
+		config,
+		adapter,
+		email,
+		role,
+		invitedBy,
+	);
+	return { url, email: inviteEmail };
 }
 
 /** English fallback copy for the invite email. */
@@ -181,12 +209,25 @@ export async function createInvite(
 	role: RoleLevel,
 	invitedBy: string,
 ): Promise<InviteTokenResult> {
-	const result = await createInviteToken(config, adapter, email, role, invitedBy);
+	const {
+		url,
+		email: inviteEmail,
+		token,
+	} = await createInviteTokenInternal(config, adapter, email, role, invitedBy);
 
 	// Send email if a sender is configured
-	if (config.email) {
+	if (config.sendStructuredEmail) {
+		await config.sendStructuredEmail({
+			kind: "invite",
+			to: email,
+			token,
+			siteName: config.siteName,
+			locale: config.emailLocale,
+			expiresInMinutes: 7 * 24 * 60,
+		});
+	} else if (config.email) {
 		const message = buildInviteEmail(
-			result.url,
+			url,
 			email,
 			config.siteName,
 			config.emailStrings,
@@ -195,7 +236,7 @@ export async function createInvite(
 		await config.email(message);
 	}
 
-	return result;
+	return { url, email: inviteEmail };
 }
 
 /**
@@ -237,6 +278,7 @@ export async function completeInvite(
 		name?: string;
 		avatarUrl?: string;
 	},
+	options?: { maxRole?: RoleLevel },
 ): Promise<User> {
 	const hash = hashToken(token);
 
@@ -249,12 +291,22 @@ export async function completeInvite(
 		throw new InviteError("invalid_token", "Invalid invite data");
 	}
 
+	const existing = await adapter.getUserByEmail(authToken.email);
+	if (existing) {
+		throw new InviteError("user_exists", "A user with this email already exists");
+	}
+
+	const role =
+		options?.maxRole !== undefined && authToken.role > options.maxRole
+			? options.maxRole
+			: authToken.role;
+
 	// Create user
 	const user = await adapter.createUser({
 		email: authToken.email,
 		name: userData.name,
 		avatarUrl: userData.avatarUrl,
-		role: authToken.role,
+		role,
 		emailVerified: true, // Email verified by accepting invite
 	});
 

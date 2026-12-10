@@ -13,6 +13,7 @@ import type { APIRoute } from "astro";
 
 import { apiSuccess } from "#api/error.js";
 import { getAuthMode } from "#auth/mode.js";
+import { isVisitorAuthActive } from "#auth/visitor-auth.js";
 
 export const prerender = false;
 
@@ -20,10 +21,11 @@ export const GET: APIRoute = async ({ locals }) => {
 	const { emdash } = locals;
 
 	const authMode = getAuthMode(emdash?.config);
+	const visitorAuthEnabled = isVisitorAuthActive(emdash?.config);
 
-	// Only check signup for passkey auth (external providers handle their own)
+	// Check signup for passkey auth OR active managed visitor auth
 	let signupEnabled = false;
-	if (emdash?.db && authMode.type === "passkey") {
+	if (emdash?.db && (authMode.type === "passkey" || visitorAuthEnabled)) {
 		try {
 			const { sql } = await import("kysely");
 			const result = await sql<{ cnt: unknown }>`
@@ -43,7 +45,9 @@ export const GET: APIRoute = async ({ locals }) => {
 
 	return apiSuccess({
 		authMode: authMode.type === "external" ? authMode.providerType : "passkey",
-		signupEnabled,
+		signupEnabled: authMode.type === "passkey" ? signupEnabled : false,
+		visitorAuthEnabled,
+		visitorSignupEnabled: visitorAuthEnabled ? signupEnabled : false,
 		providers,
 	});
 };

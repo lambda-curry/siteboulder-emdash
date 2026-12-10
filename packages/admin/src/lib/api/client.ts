@@ -287,6 +287,11 @@ export interface AdminManifest {
 	 */
 	providerManagedName?: boolean;
 	/**
+	 * Whether managed visitor authentication is configured alongside external
+	 * CMS authentication, allowing admins to manage visitor self-signup rules.
+	 */
+	visitorAuthEnabled?: boolean;
+	/**
 	 * Whether self-signup is enabled (at least one allowed domain is active).
 	 * Used by the login page to conditionally show the "Sign up" link.
 	 */
@@ -400,12 +405,16 @@ export async function fetchManifest(): Promise<AdminManifest> {
 export async function fetchAuthMode(): Promise<{
 	authMode: string;
 	signupEnabled?: boolean;
+	visitorAuthEnabled?: boolean;
+	visitorSignupEnabled?: boolean;
 	providers?: Array<{ id: string; label: string }>;
 }> {
 	const response = await apiFetch(`${API_BASE}/auth/mode`);
 	return parseApiResponse<{
 		authMode: string;
 		signupEnabled?: boolean;
+		visitorAuthEnabled?: boolean;
+		visitorSignupEnabled?: boolean;
 		providers?: Array<{ id: string; label: string }>;
 	}>(response, i18n._(msg`Failed to fetch auth mode`));
 }

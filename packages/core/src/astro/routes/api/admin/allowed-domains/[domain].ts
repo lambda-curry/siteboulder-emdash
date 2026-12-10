@@ -16,6 +16,7 @@ import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
 import { apiError, apiSuccess, handleError } from "#api/error.js";
 import { isParseError, parseBody } from "#api/parse.js";
 import { allowedDomainUpdateBody } from "#api/schemas.js";
+import { isVisitorAuthConfigured } from "#auth/visitor-auth.js";
 
 /**
  * PATCH - Update domain settings
@@ -48,8 +49,17 @@ export const PATCH: APIRoute = async ({ params, request, locals }) => {
 			return apiError("NOT_FOUND", "Domain not found", 404);
 		}
 
+		const visitorAuth = isVisitorAuthConfigured(emdash.config);
+		if (visitorAuth && body.defaultRole !== undefined && body.defaultRole > Role.SUBSCRIBER) {
+			return apiError(
+				"FORBIDDEN_ROLE",
+				"Visitor self-signup domains are restricted to the Subscriber role",
+				400,
+			);
+		}
 		// Role is already validated as RoleLevel by Zod schema
-		const defaultRole = body.defaultRole;
+		const defaultRole =
+			visitorAuth && body.defaultRole !== undefined ? Role.SUBSCRIBER : body.defaultRole;
 
 		// Update domain
 		const enabled = body.enabled ?? existing.enabled;
