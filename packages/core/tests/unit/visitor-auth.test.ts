@@ -783,5 +783,102 @@ describe("visitor auth core invariants", () => {
 		expect(await isEligibleVisitorUser(adapter, completedInviteUser, db)).toBe(true);
 		await cleanupStalePendingVisitorUser(db, adapter, "resumable-invite@example.com");
 		expect(await adapter.getUserByEmail("resumable-invite@example.com")).not.toBeNull();
+
+		// --- 3. Interval between savePasskey and consumeToken:
+		// If token consumption fails AND credential cleanup also fails, the user has
+		// a stored credential with NO consumed-enrollment receipt -> MUST stay INELIGIBLE
+		// until a subsequent retry actually consumes the token. ---
+		let intervalToken = "";
+		await requestSignup(
+			{
+				baseUrl: "https://community.siteboulder.com",
+				siteName: "Community",
+				allowWildcard: true,
+				maxRole: Role.SUBSCRIBER,
+				delayWhenUnsent: false,
+				sendStructuredEmail: async (payload) => {
+					intervalToken = payload.token;
+				},
+			},
+			adapter,
+			"interval-failure@example.com",
+		);
+		const adapterWithFailingCredDelete = {
+			...adapter,
+			deleteCredential: vi.fn(async () => {
+				throw new Error("D1 credential cleanup unavailable");
+			}),
+		};
+		await expect(
+			completeVisitorEnrollment({
+				db,
+				adapter: adapterWithFailingCredDelete,
+				token: intervalToken,
+				tokenType: "email_verify",
+				name: "Interval Member",
+				verified: { ...verifiedCred, credentialId: "cred-interval-1" },
+				consumeEnrollmentToken: async () => {
+					throw new Error("D1 token consume failed");
+				},
+				deletePendingUser: failingDeletePending,
+			}),
+		).rejects.toThrow("D1 token consume failed");
+
+		const uncommittedUser = await adapter.getUserByEmail("interval-failure@example.com");
+		expect(uncommittedUser).not.toBeNull();
+		expect(await adapter.countCredentialsByUserId(uncommittedUser!.id)).toBe(1);
+		// Must NOT be eligible before durable token consumption receipt exists!
+		expect(await isEligibleVisitorUser(adapter, uncommittedUser, db)).toBe(false);
+
+		// Retrying with the unspent token commits the receipt and flips eligibility to true
+		const committedUser = await completeVisitorEnrollment({
+			db,
+			adapter,
+			token: intervalToken,
+			tokenType: "email_verify",
+			name: "Interval Member",
+			verified: { ...verifiedCred, credentialId: "cred-interval-1" },
+		});
+		expect(committedUser.id).toBe(uncommittedUser!.id);
+		expect(await isEligibleVisitorUser(adapter, committedUser, db)).toBe(true);
+
+		// --- 4. Abandoned interval failure (dangling credential, no receipt) ->
+		// cleanupStalePendingVisitorUser reclaims both row and uncommitted credential
+		// so a fresh signup/invite is never stranded. ---
+		let abandonedToken = "";
+		await requestSignup(
+			{
+				baseUrl: "https://community.siteboulder.com",
+				siteName: "Community",
+				allowWildcard: true,
+				maxRole: Role.SUBSCRIBER,
+				delayWhenUnsent: false,
+				sendStructuredEmail: async (payload) => {
+					abandonedToken = payload.token;
+				},
+			},
+			adapter,
+			"abandoned-interval@example.com",
+		);
+		await expect(
+			completeVisitorEnrollment({
+				db,
+				adapter: adapterWithFailingCredDelete,
+				token: abandonedToken,
+				tokenType: "email_verify",
+				name: "Abandoned Member",
+				verified: { ...verifiedCred, credentialId: "cred-abandoned-1" },
+				consumeEnrollmentToken: async () => {
+					throw new Error("D1 token consume failed");
+				},
+				deletePendingUser: failingDeletePending,
+			}),
+		).rejects.toThrow("D1 token consume failed");
+		const abandonedUser = await adapter.getUserByEmail("abandoned-interval@example.com");
+		expect(abandonedUser).not.toBeNull();
+		expect(await isEligibleVisitorUser(adapter, abandonedUser, db)).toBe(false);
+		await cleanupStalePendingVisitorUser(db, adapter, "abandoned-interval@example.com");
+		expect(await adapter.getUserByEmail("abandoned-interval@example.com")).toBeNull();
+		expect(await adapter.getCredentialById("cred-abandoned-1")).toBeNull();
 	});
 });
