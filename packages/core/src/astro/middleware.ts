@@ -1424,11 +1424,11 @@ export const onRequest = defineMiddleware(async (context, next) => {
 					return migrationRequiredResponse();
 				}
 				console.error("EmDash middleware error:", error);
-				const configurationError = runtimeConfigurationErrorResponse(error, publicPath);
-				if (configurationError) return configurationError;
 				if (isReservedManagedRoute) {
 					throw error;
 				}
+				const configurationError = runtimeConfigurationErrorResponse(error, publicPath);
+				if (configurationError) return configurationError;
 			}
 
 			// Ask the adapter for a request-scoped db. When it returns one, we stash

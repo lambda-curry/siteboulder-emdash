@@ -1,5 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { EmDashConfigurationError } from "../../../src/config/errors.js";
+
 const { createDialect, getIngressContext } = vi.hoisted(() => ({
 	createDialect: vi.fn(),
 	getIngressContext: vi.fn(),
@@ -65,7 +67,7 @@ describe("reserved managed route error isolation", () => {
 		async ({ method, path, expectJson }) => {
 			vi.spyOn(console, "error").mockImplementation(() => {});
 			createDialect.mockImplementation(() => {
-				throw new Error("D1 binding unavailable");
+				throw new EmDashConfigurationError("BINDING_NOT_FOUND", "D1 binding DB not found");
 			});
 			getIngressContext.mockReturnValue({
 				ingressPath: path,
@@ -101,10 +103,16 @@ describe("reserved managed route error isolation", () => {
 			expect(createDialect).toHaveBeenCalled();
 			expect(response.status).toBe(500);
 			expect(response.headers.get("Cache-Control")).toContain("no-store");
+			const bodyText = await response.text();
+			expect(bodyText).not.toContain("BINDING_NOT_FOUND");
 			if (expectJson) {
 				expect(response.headers.get("Content-Type")).toContain("application/json");
+				expect(JSON.parse(bodyText)).toMatchObject({
+					error: { code: "INTERNAL_ERROR", message: "Internal server error" },
+				});
 			} else {
 				expect(response.headers.get("Content-Type")).toContain("text/plain");
+				expect(bodyText).toBe("Internal server error");
 			}
 			expect(next).not.toHaveBeenCalled();
 			expect(sessionGetter).not.toHaveBeenCalled();
