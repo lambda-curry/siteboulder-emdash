@@ -803,16 +803,13 @@ describe("visitor auth core invariants", () => {
 			adapter,
 			"interval-failure@example.com",
 		);
-		const adapterWithFailingCredDelete = {
-			...adapter,
-			deleteCredential: vi.fn(async () => {
-				throw new Error("D1 credential cleanup unavailable");
-			}),
-		};
+		const failingDeleteCredential = vi.fn(async () => {
+			throw new Error("D1 credential cleanup unavailable");
+		});
 		await expect(
 			completeVisitorEnrollment({
 				db,
-				adapter: adapterWithFailingCredDelete,
+				adapter,
 				token: intervalToken,
 				tokenType: "email_verify",
 				name: "Interval Member",
@@ -820,6 +817,7 @@ describe("visitor auth core invariants", () => {
 				consumeEnrollmentToken: async () => {
 					throw new Error("D1 token consume failed");
 				},
+				deleteUncommittedCredential: failingDeleteCredential,
 				deletePendingUser: failingDeletePending,
 			}),
 		).rejects.toThrow("D1 token consume failed");
@@ -863,7 +861,7 @@ describe("visitor auth core invariants", () => {
 		await expect(
 			completeVisitorEnrollment({
 				db,
-				adapter: adapterWithFailingCredDelete,
+				adapter,
 				token: abandonedToken,
 				tokenType: "email_verify",
 				name: "Abandoned Member",
@@ -871,6 +869,7 @@ describe("visitor auth core invariants", () => {
 				consumeEnrollmentToken: async () => {
 					throw new Error("D1 token consume failed");
 				},
+				deleteUncommittedCredential: failingDeleteCredential,
 				deletePendingUser: failingDeletePending,
 			}),
 		).rejects.toThrow("D1 token consume failed");
@@ -880,5 +879,75 @@ describe("visitor auth core invariants", () => {
 		await cleanupStalePendingVisitorUser(db, adapter, "abandoned-interval@example.com");
 		expect(await adapter.getUserByEmail("abandoned-interval@example.com")).toBeNull();
 		expect(await adapter.getCredentialById("cred-abandoned-1")).toBeNull();
+
+		// --- 5. Interleaved concurrent resume: pause Request A right between
+		// guarded resume UPDATE and stale-credential DELETE while Request B
+		// commits AND finalizes (clearing users.data and deleting the receipt).
+		// Request A must fail closed and leave Request B's credential untouched. ---
+		let raceToken = "";
+		await requestSignup(
+			{
+				baseUrl: "https://community.siteboulder.com",
+				siteName: "Community",
+				allowWildcard: true,
+				maxRole: Role.SUBSCRIBER,
+				delayWhenUnsent: false,
+				sendStructuredEmail: async (payload) => {
+					raceToken = payload.token;
+				},
+			},
+			adapter,
+			"interleaved-resume@example.com",
+		);
+		// Seed an uncommitted pending row first
+		await expect(
+			completeVisitorEnrollment({
+				db,
+				adapter,
+				token: raceToken,
+				tokenType: "email_verify",
+				name: "Race Seed",
+				verified: { ...verifiedCred, credentialId: "cred-race-seed" },
+				persistPasskey: async () => {
+					throw new Error("seed failure");
+				},
+				deletePendingUser: failingDeletePending,
+			}),
+		).rejects.toThrow("seed failure");
+
+		let raceWinner!: Awaited<ReturnType<typeof completeVisitorEnrollment>>;
+		const pausedAdapter = {
+			...adapter,
+			getCredentialById: async (credentialId: string) => {
+				// Runs right after Request A's guarded resume UPDATE and right before
+				// Request A's stale-credential DELETE: run Request B to full State C!
+				raceWinner = await completeVisitorEnrollment({
+					db,
+					adapter,
+					token: raceToken,
+					tokenType: "email_verify",
+					name: "Race Winner",
+					verified: { ...verifiedCred, credentialId: "cred-race-winner" },
+				});
+				return adapter.getCredentialById(credentialId);
+			},
+		};
+
+		await expect(
+			completeVisitorEnrollment({
+				db,
+				adapter: pausedAdapter,
+				token: raceToken,
+				tokenType: "email_verify",
+				name: "Race Loser",
+				verified: { ...verifiedCred, credentialId: "cred-race-loser" },
+			}),
+		).rejects.toThrow(/Invalid or expired/);
+
+		expect(raceWinner.role).toBe(Role.SUBSCRIBER);
+		expect(await adapter.getCredentialById("cred-race-winner")).not.toBeNull();
+		expect(await adapter.getCredentialById("cred-race-loser")).toBeNull();
+		expect(await adapter.countCredentialsByUserId(raceWinner.id)).toBe(1);
+		expect(await isEligibleVisitorUser(adapter, raceWinner, db)).toBe(true);
 	});
 });
