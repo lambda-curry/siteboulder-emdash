@@ -1128,6 +1128,16 @@ async function handleBearerAuth(
 	} else if (token.startsWith("ec_oat_")) {
 		resolved = await resolveOAuthToken(emdash.db, token);
 	} else {
+		// When subject-mode external auth is active, non-EmDash Bearer tokens
+		// belong to the external auth provider rather than local PAT/OAuth.
+		const bearerAuthMode = getAuthMode(emdash.config);
+		if (
+			bearerAuthMode.type === "external" &&
+			!import.meta.env.DEV &&
+			isSubjectIdentityMode(bearerAuthMode.config)
+		) {
+			return "none";
+		}
 		// Unknown token format
 		return "invalid";
 	}

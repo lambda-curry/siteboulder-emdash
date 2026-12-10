@@ -118,8 +118,17 @@ export const POST: APIRoute = async (context) => {
 				: undefined,
 		);
 
-		// Register the passkey for the new user
-		await registerPasskey(adapter, user.id, verified, "Initial passkey");
+		// Register the passkey for the new user. If credential persistence fails
+		// after account creation, clean up the passkey-less user so the visitor
+		// can restart signup instead of getting stuck on USER_EXISTS.
+		try {
+			await registerPasskey(adapter, user.id, verified, "Initial passkey");
+		} catch (credError) {
+			if (visitorAuth) {
+				await adapter.deleteUser(user.id).catch(() => {});
+			}
+			throw credError;
+		}
 
 		if (visitorAuth) {
 			const cookieName = virtualConfig?.sessionCookieName ?? "__Host-sbo-session";

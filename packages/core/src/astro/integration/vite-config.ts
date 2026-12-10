@@ -190,14 +190,22 @@ function canonicalPath(p: string): string {
 	}
 }
 
+function resolveVisitorAuthEntrypoint(projectRoot: string, entrypoint?: string): string | null {
+	if (!entrypoint) return null;
+	if (entrypoint.startsWith(".")) return resolve(projectRoot, entrypoint);
+	if (isAbsolute(entrypoint)) return resolve(entrypoint);
+	throw new Error(
+		`visitorAuth.entrypoint must be a relative or absolute file path, got: ${entrypoint}`,
+	);
+}
+
 function createVisitorAuthImportGuardPlugin(options: VitePluginOptions): Plugin {
 	const { resolvedConfig, astroConfig } = options;
 	const projectRoot = fileURLToPath(astroConfig.root);
-	const visitorEntrypoint = resolvedConfig.visitorAuth?.entrypoint;
-	const resolvedEntry =
-		visitorEntrypoint && visitorEntrypoint.startsWith(".")
-			? resolve(projectRoot, visitorEntrypoint)
-			: null;
+	const resolvedEntry = resolveVisitorAuthEntrypoint(
+		projectRoot,
+		resolvedConfig.visitorAuth?.entrypoint,
+	);
 	const canonicalEntry = resolvedEntry ? canonicalPath(resolvedEntry) : null;
 	const entryDir = resolvedEntry ? dirname(resolvedEntry) : null;
 	const canonicalEntryDir = canonicalEntry ? dirname(canonicalEntry) : null;
@@ -558,7 +566,12 @@ export function createVirtualModulesPlugin(options: VitePluginOptions, devServer
 			}
 			// Generate visitor-auth runtime module
 			if (id === RESOLVED_VIRTUAL_VISITOR_AUTH_ID) {
-				return generateVisitorAuthModule(resolvedConfig.visitorAuth?.entrypoint);
+				const projectRoot = fileURLToPath(astroConfig.root);
+				const resolvedEntrypoint = resolveVisitorAuthEntrypoint(
+					projectRoot,
+					resolvedConfig.visitorAuth?.entrypoint,
+				);
+				return generateVisitorAuthModule(resolvedEntrypoint ?? undefined);
 			}
 			// Generate auth providers module (pluggable login methods)
 			if (id === RESOLVED_VIRTUAL_AUTH_PROVIDERS_ID) {

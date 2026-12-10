@@ -112,4 +112,47 @@ describe("visitor auth middleware routing", () => {
 			expect(authenticate).not.toHaveBeenCalled();
 		}
 	});
+
+	it("routes non-EmDash Bearer tokens in ingress authorization to external auth instead of returning 401", async () => {
+		authenticate.mockResolvedValue({
+			subject: "cms-owner-1",
+			email: "owner@example.com",
+			name: "Owner",
+			role: Role.ADMIN,
+		});
+		getIngressContext.mockReturnValue({
+			ingressPath: "/_emdash/api/auth/me",
+			ingressMethod: "GET",
+			isReservedIngress: true,
+			authorization: "Bearer external-cms-oauth-token-value",
+		});
+		const url = new URL("/_emdash/api/auth/me", "https://community.siteboulder.com");
+		const next = vi.fn(async () => new Response("ok", { status: 200 }));
+		const res = await onRequest(
+			{
+				url,
+				request: new Request(url, { method: "GET" }),
+				locals: {
+					emdash: {
+						db,
+						config: {
+							auth: {
+								type: "siteboulder",
+								entrypoint: "test-auth",
+								config: { identityMode: "subject" },
+							},
+							visitorAuth: {
+								entrypoint: "./src/siteboulder/visitor-auth-runtime.ts",
+								publicOrigin: "https://community.siteboulder.com",
+							},
+						},
+					},
+				},
+			} as unknown as Parameters<AuthMiddlewareModule["onRequest"]>[0],
+			next,
+		);
+		expect(res.status).toBe(200);
+		expect(authenticate).toHaveBeenCalledOnce();
+		expect(next).toHaveBeenCalledOnce();
+	});
 });
