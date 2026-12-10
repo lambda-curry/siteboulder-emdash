@@ -81,7 +81,7 @@ export function AllowedDomainsSettings() {
 	});
 
 	const isExternalAuth = manifest?.authMode && manifest.authMode !== "passkey";
-	const visitorAuthOnly = Boolean(isExternalAuth && manifest?.visitorAuthEnabled);
+	const visitorAuthOnly = Boolean(manifest?.visitorAuthEnabled);
 	const blockedByExternalAuth = Boolean(isExternalAuth && !manifest?.visitorAuthEnabled);
 	const availableRoles = visitorAuthOnly
 		? signupRoles.filter((role) => role.value === 10)

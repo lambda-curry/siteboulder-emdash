@@ -229,19 +229,18 @@ export function generateVisitorAuthModule(visitorAuthEntrypoint?: string): strin
 			`export const revokeSession = undefined;`,
 		].join("\n");
 	}
-	return `
-export {
-	sendAuthEmail,
-	getAuthMailGrant,
-	getIngressContext,
-	getVisualActionToken,
-	getQueryToken,
-	consumeAuthPostBody,
-	readSessionUserId,
-	persistSession,
-	revokeSession,
-} from ${JSON.stringify(visitorAuthEntrypoint)};
-`;
+	return [
+		`import * as visitorAuth from ${JSON.stringify(visitorAuthEntrypoint)};`,
+		`export const sendAuthEmail = visitorAuth.sendAuthEmail;`,
+		`export const getAuthMailGrant = visitorAuth.getAuthMailGrant;`,
+		`export const getIngressContext = visitorAuth.getIngressContext;`,
+		`export const getVisualActionToken = visitorAuth.getVisualActionToken;`,
+		`export const getQueryToken = visitorAuth.getQueryToken;`,
+		`export const consumeAuthPostBody = visitorAuth.consumeAuthPostBody;`,
+		`export const readSessionUserId = visitorAuth.readSessionUserId;`,
+		`export const persistSession = visitorAuth.persistSession;`,
+		`export const revokeSession = visitorAuth.revokeSession;`,
+	].join("\n");
 }
 
 /**

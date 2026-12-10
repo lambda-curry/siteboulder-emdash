@@ -81,7 +81,12 @@ const configShape = {
 	astroVersion: z.string(),
 	robotsTxtOverridden: z.boolean(),
 	visitorAuth: z.object({
-		entrypoint: z.string(),
+		entrypoint: z
+			.string()
+			.refine(
+				(value) => value.startsWith("./") || value.startsWith("../") || value.startsWith("/"),
+				"visitorAuth.entrypoint must be a relative or absolute file path",
+			),
 		publicOrigin: z.string().nullable().optional(),
 		trustedClientIpHeader: z.string().optional(),
 		landingPaths: z

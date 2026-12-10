@@ -447,6 +447,39 @@ describe("visitor auth core invariants", () => {
 			// Trusted managed boundary inside src/siteboulder/ builds cleanly
 			await expect(runBuild("src/siteboulder/worker-boundary.ts")).resolves.toBeDefined();
 
+			// Trusted EmDash core importer resolving `virtual:emdash/visitor-auth` against a
+			// relative entrypoint that omits optional hooks must link and build cleanly.
+			const trustedCoreConsumer = fileURLToPath(
+				new URL("../../src/astro/middleware/auth.ts", import.meta.url),
+			);
+			const coreEntryPlugin = {
+				name: "test-core-virtual-consumer",
+				resolveId(id: string) {
+					if (id === "\0test-core-consumer") return trustedCoreConsumer;
+					return null;
+				},
+				load(id: string) {
+					if (id === trustedCoreConsumer) {
+						return 'import { getIngressContext, sendAuthEmail } from "virtual:emdash/visitor-auth";\nexport const check = () => [typeof getIngressContext, typeof sendAuthEmail];\n';
+					}
+					return null;
+				},
+			};
+			await expect(
+				viteBuild({
+					root: tmpRoot,
+					logLevel: "silent",
+					plugins: [coreEntryPlugin, ...(viteConfig.plugins as never[])],
+					build: {
+						write: false,
+						ssr: true,
+						rollupOptions: {
+							input: "\0test-core-consumer",
+						},
+					},
+				}),
+			).resolves.toBeDefined();
+
 			// All authored import vectors fail in a real Vite build
 			await expect(runBuild("src/pages/relative-leak.ts")).rejects.toThrow(
 				/cannot be imported by authored source/,

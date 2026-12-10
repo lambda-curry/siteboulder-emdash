@@ -59,22 +59,27 @@ afterEach(() => {
 
 describe("reserved managed route error isolation", () => {
 	it.each([
-		{ method: "POST", path: "/_emdash/api/auth/logout", expectJson: true },
-		{ method: "GET", path: "/siteboulder-cms/login", expectJson: false },
-		{ method: "GET", path: "/siteboulder-cms/callback", expectJson: false },
+		{ method: "POST", path: "/_emdash/api/auth/logout", expectJson: true, withIngress: true },
+		{ method: "GET", path: "/siteboulder-cms/login", expectJson: false, withIngress: true },
+		{ method: "GET", path: "/siteboulder-cms/callback", expectJson: false, withIngress: true },
+		{ method: "GET", path: "/siteboulder-auth/magic-link", expectJson: false, withIngress: false },
 	])(
 		"returns a trusted 500 on runtime initialization failure for $method $path without invoking next() or Astro's session getter",
-		async ({ method, path, expectJson }) => {
+		async ({ method, path, expectJson, withIngress }) => {
 			vi.spyOn(console, "error").mockImplementation(() => {});
 			createDialect.mockImplementation(() => {
 				throw new EmDashConfigurationError("BINDING_NOT_FOUND", "D1 binding DB not found");
 			});
-			getIngressContext.mockReturnValue({
-				ingressPath: path,
-				ingressMethod: method,
-				isReservedIngress: true,
-				visitorSessionId: method === "POST" ? "sess-1" : null,
-			});
+			getIngressContext.mockReturnValue(
+				withIngress
+					? {
+							ingressPath: path,
+							ingressMethod: method,
+							isReservedIngress: true,
+							visitorSessionId: method === "POST" ? "sess-1" : null,
+						}
+					: undefined,
+			);
 
 			const sessionGetter = vi.fn(() => {
 				throw new Error("Astro session must not be accessed");

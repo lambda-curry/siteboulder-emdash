@@ -892,6 +892,20 @@ function localsWaitUntil(locals: object): ((promise: Promise<unknown>) => void) 
 	return undefined;
 }
 
+function isReservedManagedPath(
+	publicPath: string,
+	ingress?: { isReservedIngress?: boolean },
+): boolean {
+	return (
+		Boolean(ingress?.isReservedIngress) ||
+		publicPath.startsWith("/_emdash") ||
+		publicPath === "/siteboulder-cms" ||
+		publicPath.startsWith("/siteboulder-cms/") ||
+		publicPath === "/siteboulder-auth" ||
+		publicPath.startsWith("/siteboulder-auth/")
+	);
+}
+
 export const onRequest = defineMiddleware(async (context, next) => {
 	const { request, locals, cookies } = context;
 	const url = context.url;
@@ -1014,8 +1028,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
 				virtualConfig?.sessionCookieName ?? "astro-session",
 			);
 		const isReservedManagedRoute =
-			isVisitorAuthConfigured(config) &&
-			(Boolean(ingress?.isReservedIngress) || isEmDashRoute || isAdminOrCmsPath);
+			isVisitorAuthConfigured(config) && isReservedManagedPath(publicPath, ingress);
 		const canUseCachedBinding =
 			!isReservedManagedRoute &&
 			!isAuthenticated &&
@@ -1443,7 +1456,9 @@ export const onRequest = defineMiddleware(async (context, next) => {
 				config: config?.database?.config,
 				isAuthenticated,
 				endedAuthenticated,
-				isWrite,
+				// Visitor-session requests must read user disabled/role/external-link
+				// eligibility from primary D1 rather than a potentially stale read replica.
+				isWrite: isWrite || (isVisitorAuthConfigured(config) && hasVisitorSessionCandidate),
 				canUseCachedBinding,
 				cookies: context.cookies,
 				url,
@@ -1518,13 +1533,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
 	const configuredForReservedCatch = isVisitorAuthConfigured(getConfig());
 	const initialIngress = virtualGetIngressContext?.();
 	const initialPublicPath = stripBasePath(url.pathname);
-	const isReservedIngress =
-		Boolean(initialIngress?.isReservedIngress) ||
-		initialPublicPath.startsWith("/_emdash") ||
-		initialPublicPath === "/siteboulder-cms" ||
-		initialPublicPath.startsWith("/siteboulder-cms/") ||
-		initialPublicPath === "/siteboulder-auth" ||
-		initialPublicPath.startsWith("/siteboulder-auth/");
+	const isReservedIngress = isReservedManagedPath(initialPublicPath, initialIngress);
 
 	try {
 		const response = await runWithContext(
