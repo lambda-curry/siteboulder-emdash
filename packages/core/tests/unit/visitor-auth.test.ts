@@ -8,22 +8,15 @@ import {
 	completeInvite,
 	completeSignup,
 	createInvite,
+	hashToken,
 	requestSignup,
 	Role,
 	sendMagicLink,
 } from "@emdash-cms/auth";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
 import type { APIContext, AstroConfig, AstroCookies } from "astro";
-import {
-	Kysely,
-	PostgresAdapter,
-	PostgresIntrospector,
-	PostgresQueryCompiler,
-	type CompiledQuery,
-	type DatabaseConnection,
-	type Driver,
-	type QueryResult,
-} from "kysely";
+import { Kysely, sql } from "kysely";
+import { Pool } from "pg";
 import { build as viteBuild } from "vite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -38,9 +31,17 @@ import {
 	completeVisitorEnrollment,
 	isEligibleVisitorUser,
 } from "../../src/auth/visitor-auth.js";
+import { FailFastPostgresDialect } from "../../src/database/pg-migration-lock.js";
 import type { Database } from "../../src/database/types.js";
 import { dispatchPluginApiRequest } from "../../src/plugins/http-route-dispatch.js";
-import { setupTestDatabase, teardownTestDatabase } from "../utils/test-db.js";
+import {
+	hasPgTestDatabase,
+	PG_CONNECTION_STRING,
+	setupTestDatabase,
+	setupTestPostgresDatabase,
+	teardownTestDatabase,
+	teardownTestPostgresDatabase,
+} from "../utils/test-db.js";
 
 describe("visitor auth core invariants", () => {
 	let db: Kysely<Database>;
@@ -1047,113 +1048,45 @@ describe("visitor auth core invariants", () => {
 		expect(await adapter.countCredentialsByUserId(gapWinner.id)).toBe(1);
 		expect(await isEligibleVisitorUser(adapter, gapWinner, db)).toBe(true);
 	});
+});
 
-	it("serializes pending-enrollment credential insert on PostgreSQL with SELECT ... FOR UPDATE", async () => {
-		const runPostgresScenario = async (simulateConcurrentTakeover: boolean) => {
-			const queries: string[] = [];
-			let pendingUserData: string | null = null;
-			let pendingUserId = "";
-			let forUpdateCalls = 0;
+describe.skipIf(!hasPgTestDatabase)("visitor auth PostgreSQL concurrency", () => {
+	it("preserves a committed receipt against a competing takeover on REPEATABLE READ connections and blocks stale inserts", async () => {
+		const pgCtx = await setupTestPostgresDatabase();
+		let connA: Kysely<Database> | undefined;
+		let connB: Kysely<Database> | undefined;
+		try {
+			const dbNameResult = await sql<{ db: string }>`SELECT current_database() AS db`.execute(
+				pgCtx.db,
+			);
+			const workerUrl = new URL(PG_CONNECTION_STRING);
+			workerUrl.pathname = `/${dbNameResult.rows[0]!.db}`;
 
-			const connection: DatabaseConnection = {
-				async executeQuery<R>(compiledQuery: CompiledQuery): Promise<QueryResult<R>> {
-					const text = compiledQuery.sql;
-					queries.push(text);
-
-					if (text.startsWith('insert into "users"')) {
-						pendingUserId = String(compiledQuery.parameters[0]);
-						pendingUserData = String(compiledQuery.parameters[6]);
-						return { rows: [] };
-					}
-					if (text.includes('from "users"') && text.includes("for update")) {
-						forUpdateCalls += 1;
-						const lockedData =
-							simulateConcurrentTakeover && forUpdateCalls === 1
-								? JSON.stringify({
-										_sbo_pending_visitor_enrollment: "other-token",
-										_sbo_pending_visitor_attempt: "attempt-b",
-									})
-								: pendingUserData;
-						return {
-							rows: [
-								{
-									id: pendingUserId,
-									role: Role.SUBSCRIBER,
-									disabled: 0,
-									data: lockedData,
-								} as R,
-							],
-						};
-					}
-					if (text.startsWith('update "auth_tokens"')) {
-						return { rows: [{ hash: "token-hash" } as R] };
-					}
-					if (text.startsWith('update "users"')) {
-						return { rows: [{ id: pendingUserId } as R] };
-					}
-					return { rows: [] };
-				},
-				async *streamQuery<R>(): AsyncIterableIterator<QueryResult<R>> {
-					// Not used in this test
-				},
+			const createRepeatableReadConnection = async () => {
+				const conn = new Kysely<Database>({
+					dialect: new FailFastPostgresDialect({
+						pool: new Pool({
+							connectionString: workerUrl.toString(),
+							max: 1,
+							options: `-c search_path=${pgCtx.schemaName},public`,
+						}),
+					}),
+				});
+				await sql`SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ`.execute(
+					conn,
+				);
+				return conn;
 			};
 
-			const driver: Driver = {
-				async init() {},
-				async acquireConnection() {
-					return connection;
-				},
-				async beginTransaction() {
-					queries.push("BEGIN");
-				},
-				async commitTransaction() {
-					queries.push("COMMIT");
-				},
-				async rollbackTransaction() {
-					queries.push("ROLLBACK");
-				},
-				async releaseConnection() {},
-				async destroy() {},
-			};
+			connA = await createRepeatableReadConnection();
+			connB = await createRepeatableReadConnection();
 
-			const pgDb = new Kysely<Database>({
-				dialect: {
-					createAdapter: () => new PostgresAdapter(),
-					createDriver: () => driver,
-					createIntrospector: (instance) => new PostgresIntrospector(instance),
-					createQueryCompiler: () => new PostgresQueryCompiler(),
-				},
-			});
+			const adapterA = createKyselyAdapter(connA);
+			const adapterB = createKyselyAdapter(connB);
+			await adapterA.createAllowedDomain("*", Role.SUBSCRIBER);
 
-			const fakeAdapter = {
-				getToken: async () => ({
-					hash: "token-hash",
-					userId: null,
-					email: "pg-visitor@example.com",
-					type: "email_verify" as const,
-					role: Role.SUBSCRIBER,
-					invitedBy: null,
-					expiresAt: new Date(Date.now() + 60_000),
-					createdAt: new Date(),
-				}),
-				getAllowedDomain: async (domain: string) =>
-					domain === "*"
-						? {
-								id: "dom-1",
-								domain: "*",
-								defaultRole: Role.SUBSCRIBER,
-								enabled: true,
-								createdAt: new Date(),
-							}
-						: null,
-				getUserByEmail: async () => null,
-				getCredentialById: async () => null,
-				getOAuthAccountsByUserId: async () => [],
-				countCredentialsByUserId: async () => 0,
-			} as unknown as ReturnType<typeof createKyselyAdapter>;
-
-			const verified = {
-				credentialId: "cred-pg-1",
+			const verifiedCred = {
+				credentialId: "cred-pg-winner",
 				publicKey: new Uint8Array([1, 2, 3, 4]),
 				algorithm: -7,
 				counter: 0,
@@ -1162,52 +1095,225 @@ describe("visitor auth core invariants", () => {
 				transports: ["internal"],
 			};
 
-			try {
-				if (simulateConcurrentTakeover) {
-					await expect(
-						completeVisitorEnrollment({
-							db: pgDb,
-							adapter: fakeAdapter,
-							token: "raw-pg-token",
-							tokenType: "email_verify",
-							name: "PG Member",
-							verified,
-						}),
-					).rejects.toThrow(/Invalid or expired/);
-				} else {
-					const user = await completeVisitorEnrollment({
-						db: pgDb,
-						adapter: fakeAdapter,
-						token: "raw-pg-token",
-						tokenType: "email_verify",
-						name: "PG Member",
-						verified,
-					});
-					expect(user.email).toBe("pg-visitor@example.com");
-				}
-			} finally {
-				await pgDb.destroy();
+			// --- 1. Two-connection REPEATABLE READ receipt-vs-takeover race ---
+			// Issue two valid signup tokens for the same email before creating any user.
+			let token1 = "";
+			let token2 = "";
+			for (const assign of [
+				(t: string) => {
+					token1 = t;
+				},
+				(t: string) => {
+					token2 = t;
+				},
+			]) {
+				await requestSignup(
+					{
+						baseUrl: "https://community.siteboulder.com",
+						siteName: "Community",
+						allowWildcard: true,
+						maxRole: Role.SUBSCRIBER,
+						delayWhenUnsent: false,
+						sendStructuredEmail: async (payload) => {
+							assign(payload.token);
+						},
+					},
+					adapterA,
+					"pg-repeatable-race@example.com",
+				);
 			}
+			expect(token1).toBeTruthy();
+			expect(token2).toBeTruthy();
 
-			return queries;
-		};
+			// Seed an uncommitted pending row (with cred-pg-winner persisted, token1 still unspent)
+			await expect(
+				completeVisitorEnrollment({
+					db: connA,
+					adapter: adapterA,
+					token: token1,
+					tokenType: "email_verify",
+					name: "PG Original",
+					verified: verifiedCred,
+					consumeEnrollmentToken: async () => {
+						throw new Error("pause before receipt");
+					},
+					deleteUncommittedCredential: async () => {
+						throw new Error("keep credential");
+					},
+					deletePendingUser: async () => {
+						throw new Error("keep pending user");
+					},
+				}),
+			).rejects.toThrow("pause before receipt");
 
-		// Happy path: FOR UPDATE inside transaction precedes credential INSERT
-		const okQueries = await runPostgresScenario(false);
-		const lockIdx = okQueries.findIndex(
-			(q) => q.includes('from "users"') && q.includes("for update"),
-		);
-		const insertCredIdx = okQueries.findIndex((q) => q.startsWith('insert into "credentials"'));
-		expect(lockIdx).toBeGreaterThan(0);
-		expect(okQueries[lockIdx - 1]).toBe("BEGIN");
-		expect(insertCredIdx).toBeGreaterThan(lockIdx);
-		expect(okQueries.some((q) => q === "COMMIT")).toBe(true);
+			const seededUser = await adapterA.getUserByEmail("pg-repeatable-race@example.com");
+			expect(seededUser).not.toBeNull();
+			expect(await isEligibleVisitorUser(adapterA, seededUser, connA)).toBe(false);
 
-		// Concurrent takeover observed under FOR UPDATE: credential INSERT is skipped completely
-		const takeoverQueries = await runPostgresScenario(true);
-		expect(
-			takeoverQueries.some((q) => q.includes('from "users"') && q.includes("for update")),
-		).toBe(true);
-		expect(takeoverQueries.some((q) => q.startsWith('insert into "credentials"'))).toBe(false);
-	});
+			// Connection A locks users(id) FOR UPDATE and writes the consumed_visitor_enrollment
+			// receipt inside an open transaction. While A holds the lock, Connection B (whose
+			// default isolation is REPEATABLE READ) runs completeVisitorEnrollment with token2
+			// and blocks on A's FOR UPDATE lock. When A commits, B MUST read the committed
+			// receipt at READ COMMITTED and reject takeover instead of overwriting users.data.
+			let releaseCommitA!: () => void;
+			const holdCommitA = new Promise<void>((resolve) => {
+				releaseCommitA = resolve;
+			});
+			let lockAcquiredA!: () => void;
+			const waitLockA = new Promise<void>((resolve) => {
+				lockAcquiredA = resolve;
+			});
+
+			const txA = connA
+				.transaction()
+				.setIsolationLevel("read committed")
+				.execute(async (trx) => {
+					await trx
+						.selectFrom("users")
+						.select(["id"])
+						.where("id", "=", seededUser!.id)
+						.forUpdate()
+						.executeTakeFirstOrThrow();
+					await trx
+						.updateTable("auth_tokens")
+						.set({
+							type: "consumed_visitor_enrollment",
+							user_id: seededUser!.id,
+							expires_at: "9999-12-31T23:59:59.999Z",
+						})
+						.where("hash", "=", hashToken(token1))
+						.where("type", "=", "email_verify")
+						.execute();
+					lockAcquiredA();
+					await holdCommitA;
+				});
+
+			await waitLockA;
+
+			const competingTakeover = completeVisitorEnrollment({
+				db: connB,
+				adapter: adapterB,
+				token: token2,
+				tokenType: "email_verify",
+				name: "PG Competitor",
+				verified: { ...verifiedCred, credentialId: "cred-pg-competitor" },
+			});
+			// Prevent unhandled rejection if competingTakeover settles before expect()
+			competingTakeover.catch(() => {});
+
+			// Wait until Connection B is actively blocked on Connection A's row lock in Postgres
+			const deadline = Date.now() + 5_000;
+			let waitingOnLock = false;
+			while (Date.now() < deadline) {
+				const lockCheck = await sql<{ waiting: number }>`
+					SELECT COUNT(*)::int AS waiting
+					FROM pg_stat_activity
+					WHERE datname = current_database()
+					  AND wait_event_type = 'Lock'
+					  AND query LIKE '%for update%'
+				`.execute(pgCtx.db);
+				if ((lockCheck.rows[0]?.waiting ?? 0) > 0) {
+					waitingOnLock = true;
+					break;
+				}
+				await new Promise((resolve) => setTimeout(resolve, 25));
+			}
+			expect(waitingOnLock).toBe(true);
+
+			// Commit Connection A's receipt while Connection B is already inside its transaction
+			releaseCommitA();
+			await txA;
+
+			await expect(competingTakeover).rejects.toThrow(/already exists/);
+
+			// Original user keeps its pending receipt + credential and remains sign-in eligible
+			const survivingUser = await adapterA.getUserByEmail("pg-repeatable-race@example.com");
+			expect(survivingUser).not.toBeNull();
+			expect(await isEligibleVisitorUser(adapterA, survivingUser, connA)).toBe(true);
+			expect(await adapterA.getCredentialById("cred-pg-winner")).not.toBeNull();
+			expect(await adapterA.getCredentialById("cred-pg-competitor")).toBeNull();
+			expect(Number(await adapterA.countCredentialsByUserId(survivingUser!.id))).toBe(1);
+
+			// --- 2. Two-connection PostgreSQL insert-vs-takeover gap ---
+			let gapToken = "";
+			await requestSignup(
+				{
+					baseUrl: "https://community.siteboulder.com",
+					siteName: "Community",
+					allowWildcard: true,
+					maxRole: Role.SUBSCRIBER,
+					delayWhenUnsent: false,
+					sendStructuredEmail: async (payload) => {
+						gapToken = payload.token;
+					},
+				},
+				adapterA,
+				"pg-insert-gap@example.com",
+			);
+			await expect(
+				completeVisitorEnrollment({
+					db: connA,
+					adapter: adapterA,
+					token: gapToken,
+					tokenType: "email_verify",
+					name: "PG Gap Seed",
+					verified: { ...verifiedCred, credentialId: "cred-pg-gap-seed" },
+					persistPasskey: async () => {
+						throw new Error("seed failure");
+					},
+					deletePendingUser: async () => {
+						throw new Error("keep pending user");
+					},
+				}),
+			).rejects.toThrow("seed failure");
+
+			let releaseWinner!: () => void;
+			const winnerHold = new Promise<void>((resolve) => {
+				releaseWinner = resolve;
+			});
+			let winnerReady!: () => void;
+			const winnerAtInsert = new Promise<void>((resolve) => {
+				winnerReady = resolve;
+			});
+			let winnerPromise!: Promise<Awaited<ReturnType<typeof completeVisitorEnrollment>>>;
+
+			await expect(
+				completeVisitorEnrollment({
+					db: connA,
+					adapter: adapterA,
+					token: gapToken,
+					tokenType: "email_verify",
+					name: "PG Gap Loser",
+					verified: { ...verifiedCred, credentialId: "cred-pg-gap-loser" },
+					beforePersistPasskey: async () => {
+						winnerPromise = completeVisitorEnrollment({
+							db: connB!,
+							adapter: adapterB,
+							token: gapToken,
+							tokenType: "email_verify",
+							name: "PG Gap Winner",
+							verified: { ...verifiedCred, credentialId: "cred-pg-gap-winner" },
+							beforePersistPasskey: async () => {
+								winnerReady();
+								await winnerHold;
+							},
+						});
+						await winnerAtInsert;
+					},
+				}),
+			).rejects.toThrow(/Invalid or expired/);
+
+			expect(await adapterA.getCredentialById("cred-pg-gap-loser")).toBeNull();
+			releaseWinner();
+			const gapWinner = await winnerPromise;
+			expect(await adapterA.getCredentialById("cred-pg-gap-winner")).not.toBeNull();
+			expect(await adapterA.getCredentialById("cred-pg-gap-loser")).toBeNull();
+			expect(Number(await adapterA.countCredentialsByUserId(gapWinner.id))).toBe(1);
+			expect(await isEligibleVisitorUser(adapterA, gapWinner, connA)).toBe(true);
+		} finally {
+			if (connA) await connA.destroy();
+			if (connB) await connB.destroy();
+			await teardownTestPostgresDatabase(pgCtx);
+		}
+	}, 30_000);
 });
