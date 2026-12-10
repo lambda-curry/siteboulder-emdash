@@ -5,7 +5,7 @@
  * Vite-specific configuration for EmDash.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, relative, resolve, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -152,7 +152,163 @@ export function resolveAdminDist(): string {
 }
 
 const SCRIPT_EXT_RE = /\.[cm]?[jt]sx?$/;
-const EMDASH_CORE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const LEADING_SLASHES_RE = /^\/+/;
+
+/**
+ * Locate the exact `emdash` package root directory by walking up to the nearest
+ * `package.json` with `name === "emdash"`. Works identically from source
+ * (`src/astro/integration/vite-config.ts`) and bundled dist (`dist/astro/index.mjs`).
+ */
+function findEmdashCoreRoot(): string {
+	let dir = dirname(fileURLToPath(import.meta.url));
+	for (let i = 0; i < 8; i++) {
+		const pkgPath = resolve(dir, "package.json");
+		if (existsSync(pkgPath)) {
+			try {
+				const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown };
+				if (pkg.name === "emdash") return dir;
+			} catch {
+				// Keep walking if unreadable
+			}
+		}
+		const parent = dirname(dir);
+		if (parent === dir) break;
+		dir = parent;
+	}
+	throw new Error("Could not resolve emdash package root");
+}
+
+const EMDASH_CORE_ROOT = findEmdashCoreRoot();
+
+function canonicalPath(p: string): string {
+	try {
+		return realpathSync(p);
+	} catch {
+		return resolve(p);
+	}
+}
+
+function createVisitorAuthImportGuardPlugin(options: VitePluginOptions): Plugin {
+	const { resolvedConfig, astroConfig } = options;
+	const projectRoot = fileURLToPath(astroConfig.root);
+	const visitorEntrypoint = resolvedConfig.visitorAuth?.entrypoint;
+	const resolvedEntry =
+		visitorEntrypoint && visitorEntrypoint.startsWith(".")
+			? resolve(projectRoot, visitorEntrypoint)
+			: null;
+	const canonicalEntry = resolvedEntry ? canonicalPath(resolvedEntry) : null;
+	const entryDir = resolvedEntry ? dirname(resolvedEntry) : null;
+	const canonicalEntryDir = canonicalEntry ? dirname(canonicalEntry) : null;
+	const normalizedEntryNoExt = resolvedEntry ? resolvedEntry.replace(SCRIPT_EXT_RE, "") : null;
+	const canonicalEntryNoExt = canonicalEntry ? canonicalEntry.replace(SCRIPT_EXT_RE, "") : null;
+	const canonicalCoreRoot = canonicalPath(EMDASH_CORE_ROOT);
+	const cmsPagesDir = resolve(projectRoot, "src/pages/siteboulder-cms");
+	const workerEntry = resolve(projectRoot, "src/worker.ts");
+
+	function isTrustedVirtualImporter(cleanImporter: string): boolean {
+		if (cleanImporter.startsWith("\0virtual:emdash/")) return true;
+		if (!cleanImporter) return false;
+		return (
+			isInside(EMDASH_CORE_ROOT, cleanImporter) ||
+			isInside(canonicalCoreRoot, canonicalPath(cleanImporter))
+		);
+	}
+
+	function isTrustedEntryImporter(cleanImporter: string): boolean {
+		if (!entryDir || !canonicalEntryDir) return false;
+		if (isTrustedVirtualImporter(cleanImporter)) return true;
+		const canonicalImporter = canonicalPath(cleanImporter);
+		return (
+			isInside(entryDir, cleanImporter) ||
+			isInside(canonicalEntryDir, canonicalImporter) ||
+			isInside(cmsPagesDir, cleanImporter) ||
+			isInside(canonicalPath(cmsPagesDir), canonicalImporter) ||
+			cleanImporter === workerEntry ||
+			canonicalImporter === canonicalPath(workerEntry)
+		);
+	}
+
+	function matchesProtectedEntry(candidate: string): boolean {
+		if (!resolvedEntry || !canonicalEntry || !normalizedEntryNoExt || !canonicalEntryNoExt) {
+			return false;
+		}
+		if (
+			candidate === resolvedEntry ||
+			candidate.replace(SCRIPT_EXT_RE, "") === normalizedEntryNoExt
+		) {
+			return true;
+		}
+		const canon = canonicalPath(candidate);
+		return canon === canonicalEntry || canon.replace(SCRIPT_EXT_RE, "") === canonicalEntryNoExt;
+	}
+
+	return {
+		name: "emdash-visitor-auth-import-guard",
+		enforce: "pre",
+		resolveId(id: string, importer?: string) {
+			const cleanImporter = importer?.split("?", 1)[0] ?? "";
+			const cleanId = id.split("?", 1)[0] ?? id;
+			if (cleanId === VIRTUAL_VISITOR_AUTH_ID || cleanId === RESOLVED_VIRTUAL_VISITOR_AUTH_ID) {
+				if (!isTrustedVirtualImporter(cleanImporter)) {
+					throw new Error(
+						"virtual:emdash/visitor-auth is restricted to trusted EmDash core modules",
+					);
+				}
+				return RESOLVED_VIRTUAL_VISITOR_AUTH_ID;
+			}
+			if (resolvedEntry && cleanImporter) {
+				let candidateResolved: string | null = null;
+				if (cleanId.startsWith(".")) {
+					candidateResolved = resolve(dirname(cleanImporter), cleanId);
+				} else if (cleanId.startsWith("/@fs/")) {
+					candidateResolved = cleanId.slice("/@fs".length);
+				} else if (cleanId.startsWith("file://")) {
+					try {
+						candidateResolved = fileURLToPath(cleanId);
+					} catch {
+						candidateResolved = null;
+					}
+				} else if (isAbsolute(cleanId)) {
+					// Handle both absolute filesystem paths and Vite root-relative `/src/...` imports.
+					candidateResolved = existsSync(cleanId)
+						? cleanId
+						: resolve(projectRoot, cleanId.replace(LEADING_SLASHES_RE, ""));
+				}
+				if (candidateResolved && matchesProtectedEntry(candidateResolved)) {
+					if (!isTrustedEntryImporter(cleanImporter)) {
+						throw new Error(
+							"Managed visitor-auth runtime module cannot be imported by authored source",
+						);
+					}
+				}
+			}
+			return null;
+		},
+		moduleParsed(info) {
+			const cleanImporter = info.id.split("?", 1)[0] ?? "";
+			const allImported = [...info.importedIds, ...info.dynamicallyImportedIds];
+			for (const target of allImported) {
+				const cleanTarget = target.split("?", 1)[0] ?? target;
+				if (
+					cleanTarget === VIRTUAL_VISITOR_AUTH_ID ||
+					cleanTarget === RESOLVED_VIRTUAL_VISITOR_AUTH_ID
+				) {
+					if (!isTrustedVirtualImporter(cleanImporter)) {
+						throw new Error(
+							"virtual:emdash/visitor-auth is restricted to trusted EmDash core modules",
+						);
+					}
+				} else if (resolvedEntry && matchesProtectedEntry(cleanTarget)) {
+					if (!isTrustedEntryImporter(cleanImporter)) {
+						throw new Error(
+							"Managed visitor-auth runtime module cannot be imported by authored source",
+						);
+					}
+				}
+			}
+		},
+	};
+}
 
 /**
  * Check whether child is inside parent without relying on simple prefix checks.
@@ -247,48 +403,7 @@ export function createVirtualModulesPlugin(options: VitePluginOptions, devServer
 		configResolved(config) {
 			viteCommand = config.command;
 		},
-		resolveId(id: string, importer?: string) {
-			const cleanImporter = importer?.split("?", 1)[0] ?? "";
-			if (id === VIRTUAL_VISITOR_AUTH_ID) {
-				const trustedImporter =
-					cleanImporter.startsWith("\0virtual:emdash/") ||
-					(cleanImporter !== "" && isInside(EMDASH_CORE_ROOT, cleanImporter));
-				if (!trustedImporter) {
-					throw new Error(
-						"virtual:emdash/visitor-auth is restricted to trusted EmDash core modules",
-					);
-				}
-				return RESOLVED_VIRTUAL_VISITOR_AUTH_ID;
-			}
-			const visitorEntrypoint = resolvedConfig.visitorAuth?.entrypoint;
-			if (visitorEntrypoint && cleanImporter && visitorEntrypoint.startsWith(".")) {
-				const projectRoot = fileURLToPath(astroConfig.root);
-				const resolvedEntry = resolve(projectRoot, visitorEntrypoint);
-				const entryDir = dirname(resolvedEntry);
-				const normalizedEntryNoExt = resolvedEntry.replace(SCRIPT_EXT_RE, "");
-				const candidateResolved = id.startsWith(".")
-					? resolve(dirname(cleanImporter), id.split("?", 1)[0] ?? id)
-					: isAbsolute(id)
-						? (id.split("?", 1)[0] ?? id)
-						: null;
-				if (
-					candidateResolved &&
-					(candidateResolved === resolvedEntry ||
-						candidateResolved.replace(SCRIPT_EXT_RE, "") === normalizedEntryNoExt)
-				) {
-					const trustedEntryImporter =
-						cleanImporter.startsWith("\0virtual:emdash/") ||
-						isInside(EMDASH_CORE_ROOT, cleanImporter) ||
-						isInside(entryDir, cleanImporter) ||
-						isInside(resolve(projectRoot, "src/pages/siteboulder-cms"), cleanImporter) ||
-						cleanImporter === resolve(projectRoot, "src/worker.ts");
-					if (!trustedEntryImporter) {
-						throw new Error(
-							"Managed visitor-auth runtime module cannot be imported by authored source",
-						);
-					}
-				}
-			}
+		resolveId(id: string) {
 			if (id === VIRTUAL_ADMIN_LOADER_ID) return RESOLVED_ADMIN_LOADER_ID;
 			if (id === RESOLVED_ADMIN_ENTRY_ID) return id;
 			if (id === VIRTUAL_CONFIG_ID) {
@@ -694,6 +809,7 @@ export function createViteConfig(
 		},
 		// eslint-disable-next-line typescript/no-unsafe-type-assertion -- Monorepo has both vite 6 (docs) and vite 7 (core). tsgo resolves correctly.
 		plugins: [
+			createVisitorAuthImportGuardPlugin(options),
 			createVirtualModulesPlugin(options, isDev),
 			...(isDev && !cloudflare
 				? [{ name: "emdash-runtime-shutdown", apply: "serve", closeBundle: shutdownRuntime }]

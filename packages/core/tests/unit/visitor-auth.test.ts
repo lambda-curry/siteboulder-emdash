@@ -1,4 +1,7 @@
-import { fileURLToPath } from "node:url";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
 	canSignup,
@@ -12,6 +15,7 @@ import {
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
 import type { APIContext, AstroConfig, AstroCookies } from "astro";
 import type { Kysely } from "kysely";
+import { build as viteBuild } from "vite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createViteConfig } from "../../src/astro/integration/vite-config.js";
@@ -370,56 +374,185 @@ describe("visitor auth core invariants", () => {
 		expect(otherClient.allowed).toBe(true);
 	});
 
-	it("blocks authored imports of virtual:emdash/visitor-auth and the configured entrypoint in Vite", () => {
-		const viteConfig = createViteConfig(
-			{
-				serializableConfig: {
-					visitorAuth: {
-						entrypoint: "./src/siteboulder/visitor-auth-runtime.ts",
-						publicOrigin: "https://community.siteboulder.com",
+	it("blocks authored imports of virtual:emdash/visitor-auth and the configured entrypoint in a real Vite build", async () => {
+		const tmpRoot = mkdtempSync(join(tmpdir(), "emdash-visitor-guard-"));
+		try {
+			mkdirSync(join(tmpRoot, "src/siteboulder"), { recursive: true });
+			mkdirSync(join(tmpRoot, "src/pages"), { recursive: true });
+			writeFileSync(
+				join(tmpRoot, "src/siteboulder/visitor-auth-runtime.ts"),
+				'export const getIngressContext = () => ({ visitorSessionId: "secret" });\n',
+			);
+			writeFileSync(
+				join(tmpRoot, "src/siteboulder/worker-boundary.ts"),
+				'import { getIngressContext } from "./visitor-auth-runtime.ts";\nexport const boundary = () => getIngressContext();\n',
+			);
+			writeFileSync(
+				join(tmpRoot, "src/pages/relative-leak.ts"),
+				'import { getIngressContext } from "../siteboulder/visitor-auth-runtime.ts";\nexport default getIngressContext;\n',
+			);
+			writeFileSync(
+				join(tmpRoot, "src/pages/root-relative-leak.ts"),
+				'import { getIngressContext } from "/src/siteboulder/visitor-auth-runtime.ts";\nexport default getIngressContext;\n',
+			);
+			writeFileSync(
+				join(tmpRoot, "src/pages/alias-leak.ts"),
+				'import { getIngressContext } from "@sbo/visitor-auth-runtime";\nexport default getIngressContext;\n',
+			);
+			writeFileSync(
+				join(tmpRoot, "src/pages/virtual-leak.ts"),
+				'import { getIngressContext } from "virtual:emdash/visitor-auth";\nexport default getIngressContext;\n',
+			);
+
+			const viteConfig = createViteConfig(
+				{
+					serializableConfig: {
+						visitorAuth: {
+							entrypoint: "./src/siteboulder/visitor-auth-runtime.ts",
+							publicOrigin: "https://community.siteboulder.com",
+						},
+					} as never,
+					resolvedConfig: {
+						database: { type: "sqlite", entrypoint: "sqlite", config: {} },
+						visitorAuth: {
+							entrypoint: "./src/siteboulder/visitor-auth-runtime.ts",
+							publicOrigin: "https://community.siteboulder.com",
+						},
+					} as never,
+					pluginDescriptors: [],
+					astroConfig: { root: pathToFileURL(`${tmpRoot}/`) } as AstroConfig,
+				},
+				"build",
+			);
+
+			const runBuild = (entry: string) =>
+				viteBuild({
+					root: tmpRoot,
+					logLevel: "silent",
+					resolve: {
+						alias: {
+							"@sbo": join(tmpRoot, "src/siteboulder"),
+						},
 					},
-				} as never,
-				resolvedConfig: {
+					plugins: viteConfig.plugins as never,
+					build: {
+						write: false,
+						ssr: true,
+						rollupOptions: {
+							input: join(tmpRoot, entry),
+						},
+					},
+				});
+
+			// Trusted managed boundary inside src/siteboulder/ builds cleanly
+			await expect(runBuild("src/siteboulder/worker-boundary.ts")).resolves.toBeDefined();
+
+			// All authored import vectors fail in a real Vite build
+			await expect(runBuild("src/pages/relative-leak.ts")).rejects.toThrow(
+				/cannot be imported by authored source/,
+			);
+			await expect(runBuild("src/pages/root-relative-leak.ts")).rejects.toThrow(
+				/cannot be imported by authored source/,
+			);
+			await expect(runBuild("src/pages/alias-leak.ts")).rejects.toThrow(
+				/cannot be imported by authored source/,
+			);
+			await expect(runBuild("src/pages/virtual-leak.ts")).rejects.toThrow(
+				/restricted to trusted EmDash core modules/,
+			);
+
+			// Also verify the guard plugin itself resolves core importers cleanly and rejects sibling packages
+			const guardPlugin = (
+				(viteConfig.plugins ?? []) as Array<{
+					name?: string;
+					enforce?: string;
+					resolveId?: (id: string, importer?: string) => unknown;
+				}>
+			).find((p) => p?.name === "emdash-visitor-auth-import-guard");
+			expect(guardPlugin?.enforce).toBe("pre");
+			const coreImporter = fileURLToPath(
+				new URL("../../src/astro/middleware/auth.ts", import.meta.url),
+			);
+			expect(guardPlugin!.resolveId!("virtual:emdash/visitor-auth", coreImporter)).toBe(
+				"\0virtual:emdash/visitor-auth",
+			);
+			const siblingPackageImporter = fileURLToPath(
+				new URL("../../../admin/src/index.ts", import.meta.url),
+			);
+			expect(() =>
+				guardPlugin!.resolveId!("virtual:emdash/visitor-auth", siblingPackageImporter),
+			).toThrow(/restricted to trusted EmDash core modules/);
+
+			// When dist/astro/index.mjs is built, verify packaged integration enforces the same boundary
+			const distAstroPath = fileURLToPath(new URL("../../dist/astro/index.mjs", import.meta.url));
+			if (existsSync(distAstroPath)) {
+				const distMod = (await import(pathToFileURL(distAstroPath).href)) as {
+					default: (opts: unknown) => {
+						hooks: {
+							"astro:config:setup": (ctx: {
+								config: AstroConfig;
+								command: string;
+								injectRoute: () => void;
+								addMiddleware: () => void;
+								updateConfig: (cfg: { vite?: { plugins?: unknown[] } }) => void;
+								logger: { info: () => void; warn: () => void; error: () => void };
+							}) => Promise<void> | void;
+						};
+					};
+				};
+				let packagedPlugins: unknown[] = [];
+				const integration = distMod.default({
 					database: { type: "sqlite", entrypoint: "sqlite", config: {} },
 					visitorAuth: {
 						entrypoint: "./src/siteboulder/visitor-auth-runtime.ts",
 						publicOrigin: "https://community.siteboulder.com",
 					},
-				} as never,
-				pluginDescriptors: [],
-				astroConfig: { root: new URL("file:///site/") } as AstroConfig,
-			},
-			"build",
-		);
-		const plugins = (viteConfig.plugins ?? []) as Array<{
-			name?: string;
-			resolveId?: (id: string, importer?: string) => unknown;
-		}>;
-		const emdashPlugin = plugins.find((p) => p?.name === "emdash-virtual-modules");
-		expect(emdashPlugin?.resolveId).toBeTypeOf("function");
-
-		const coreImporter = fileURLToPath(
-			new URL("../../src/astro/middleware/auth.ts", import.meta.url),
-		);
-		expect(emdashPlugin!.resolveId!("virtual:emdash/visitor-auth", coreImporter)).toBe(
-			"\0virtual:emdash/visitor-auth",
-		);
-		expect(() =>
-			emdashPlugin!.resolveId!("virtual:emdash/visitor-auth", "/site/src/pages/index.astro"),
-		).toThrow(/restricted to trusted EmDash core modules/);
-		expect(() =>
-			emdashPlugin!.resolveId!(
-				"../siteboulder/visitor-auth-runtime.ts",
-				"/site/src/pages/index.astro",
-			),
-		).toThrow(/cannot be imported by authored source/);
-		// Trusted worker boundary under src/siteboulder/ is allowed
-		expect(() =>
-			emdashPlugin!.resolveId!(
-				"./visitor-auth-runtime.ts",
-				"/site/src/siteboulder/worker-boundary.ts",
-			),
-		).not.toThrow();
+				});
+				await integration.hooks["astro:config:setup"]({
+					config: {
+						root: pathToFileURL(`${tmpRoot}/`),
+						srcDir: pathToFileURL(`${tmpRoot}/src/`),
+						base: "/",
+						integrations: [],
+						image: {},
+						security: {},
+					} as unknown as AstroConfig,
+					command: "build",
+					injectRoute: () => {},
+					addMiddleware: () => {},
+					updateConfig: (cfg) => {
+						if (cfg.vite?.plugins) packagedPlugins = cfg.vite.plugins;
+					},
+					logger: { info: () => {}, warn: () => {}, error: () => {} },
+				});
+				expect(packagedPlugins.length).toBeGreaterThan(0);
+				await expect(
+					viteBuild({
+						root: tmpRoot,
+						logLevel: "silent",
+						plugins: packagedPlugins as never,
+						build: {
+							write: false,
+							ssr: true,
+							rollupOptions: {
+								input: join(tmpRoot, "src/pages/relative-leak.ts"),
+							},
+						},
+					}),
+				).rejects.toThrow(/cannot be imported by authored source/);
+				const packagedGuard = (
+					packagedPlugins as Array<{
+						name?: string;
+						resolveId?: (id: string, importer?: string) => unknown;
+					}>
+				).find((p) => p?.name === "emdash-visitor-auth-import-guard");
+				expect(() =>
+					packagedGuard!.resolveId!("virtual:emdash/visitor-auth", siblingPackageImporter),
+				).toThrow(/restricted to trusted EmDash core modules/);
+			}
+		} finally {
+			rmSync(tmpRoot, { recursive: true, force: true });
+		}
 	});
 
 	it("never accesses Astro's session getter on managed visitor logout and fails closed when hooks are absent", async () => {

@@ -21,7 +21,7 @@ import { isVisitorAuthConfigured } from "#auth/visitor-auth.js";
 export const POST: APIRoute = async (context) => {
 	const { url, cookies, locals } = context;
 	try {
-		if (isVisitorAuthConfigured(locals?.emdash?.config)) {
+		if (isVisitorAuthConfigured(locals?.emdash?.config ?? virtualConfig)) {
 			if (typeof virtualRevokeSession !== "function") {
 				return apiError(
 					"SESSION_STORE_UNAVAILABLE",
