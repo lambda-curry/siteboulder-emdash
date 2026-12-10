@@ -88,6 +88,7 @@ export {
 	type MagicLinkConfig,
 	type MagicLinkEmailStrings,
 	type MagicLinkUrlOptions,
+	type StructuredMagicLinkEmailPayload,
 } from "./magic-link/index.js";
 
 // Invite
@@ -102,6 +103,7 @@ export {
 	type InviteConfig,
 	type InviteTokenResult,
 	type InviteEmailStrings,
+	type StructuredInviteEmailPayload,
 	type EmailSendFn,
 } from "./invite.js";
 
@@ -113,6 +115,8 @@ export {
 	completeSignup,
 	SignupError,
 	type SignupConfig,
+	type SignupPolicyOptions,
+	type StructuredSignupEmailPayload,
 } from "./signup.js";
 
 // OAuth

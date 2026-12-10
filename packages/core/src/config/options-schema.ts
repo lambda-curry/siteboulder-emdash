@@ -80,6 +80,18 @@ const configShape = {
 	}),
 	astroVersion: z.string(),
 	robotsTxtOverridden: z.boolean(),
+	visitorAuth: z.object({
+		entrypoint: z.string(),
+		publicOrigin: z.string().nullable().optional(),
+		trustedClientIpHeader: z.string().optional(),
+		landingPaths: z
+			.object({
+				signup: z.string().optional(),
+				invite: z.string().optional(),
+				magicLink: z.string().optional(),
+			})
+			.optional(),
+	}),
 } satisfies { [K in keyof Required<EmDashConfig>]: z.ZodType };
 
 const configSchema = z.looseObject(

@@ -36,6 +36,8 @@ import {
 	RESOLVED_VIRTUAL_SANDBOXED_PLUGINS_ID,
 	VIRTUAL_AUTH_ID,
 	RESOLVED_VIRTUAL_AUTH_ID,
+	VIRTUAL_VISITOR_AUTH_ID,
+	RESOLVED_VIRTUAL_VISITOR_AUTH_ID,
 	VIRTUAL_AUTH_PROVIDERS_ID,
 	RESOLVED_VIRTUAL_AUTH_PROVIDERS_ID,
 	VIRTUAL_MEDIA_PROVIDERS_ID,
@@ -71,6 +73,7 @@ import {
 	generateStorageModule,
 	generateObjectCacheModule,
 	generateAuthModule,
+	generateVisitorAuthModule,
 	generateAuthProvidersModule,
 	generatePluginsModule,
 	generateAdminRegistryModule,
@@ -271,6 +274,9 @@ export function createVirtualModulesPlugin(options: VitePluginOptions, devServer
 			if (id === VIRTUAL_AUTH_ID) {
 				return RESOLVED_VIRTUAL_AUTH_ID;
 			}
+			if (id === VIRTUAL_VISITOR_AUTH_ID) {
+				return RESOLVED_VIRTUAL_VISITOR_AUTH_ID;
+			}
 			if (id === VIRTUAL_AUTH_PROVIDERS_ID) {
 				return RESOLVED_VIRTUAL_AUTH_PROVIDERS_ID;
 			}
@@ -391,6 +397,10 @@ export function createVirtualModulesPlugin(options: VitePluginOptions, devServer
 					return generateAuthModule(undefined);
 				}
 				return generateAuthModule(authDescriptor.entrypoint);
+			}
+			// Generate visitor-auth runtime module
+			if (id === RESOLVED_VIRTUAL_VISITOR_AUTH_ID) {
+				return generateVisitorAuthModule(resolvedConfig.visitorAuth?.entrypoint);
 			}
 			// Generate auth providers module (pluggable login methods)
 			if (id === RESOLVED_VIRTUAL_AUTH_PROVIDERS_ID) {

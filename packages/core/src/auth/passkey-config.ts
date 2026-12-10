@@ -64,3 +64,40 @@ export function getPasskeyConfig(
 
 	return { rpName, rpId, origins };
 }
+
+/**
+ * Get strict visitor-auth passkey configuration pinned exclusively to the
+ * attested canonical public origin (`visitorAuth.publicOrigin`).
+ *
+ * Returns `null` when no valid canonical HTTPS public origin is configured,
+ * ensuring visitor WebAuthn never falls back to a private CMS origin or
+ * request Host header.
+ */
+export function getVisitorPasskeyConfig(
+	publicOrigin: string | null | undefined,
+	siteName?: string,
+): PasskeyConfig | null {
+	if (typeof publicOrigin !== "string" || !publicOrigin) return null;
+	let parsed: URL;
+	try {
+		parsed = new URL(publicOrigin);
+	} catch {
+		return null;
+	}
+	if (
+		parsed.protocol !== "https:" ||
+		parsed.username ||
+		parsed.password ||
+		parsed.pathname !== "/" ||
+		parsed.search ||
+		parsed.hash ||
+		parsed.origin !== publicOrigin
+	) {
+		return null;
+	}
+	return {
+		rpName: siteName || parsed.hostname,
+		rpId: parsed.hostname,
+		origins: [parsed.origin],
+	};
+}

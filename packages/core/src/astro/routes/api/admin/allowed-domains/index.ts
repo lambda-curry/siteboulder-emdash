@@ -16,6 +16,7 @@ import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
 import { apiError, apiSuccess, handleError } from "#api/error.js";
 import { isParseError, parseBody } from "#api/parse.js";
 import { allowedDomainCreateBody } from "#api/schemas.js";
+import { isVisitorAuthConfigured } from "#auth/visitor-auth.js";
 
 const DOMAIN_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9-]*(\.[a-zA-Z0-9-]+)+$/;
 
@@ -72,12 +73,22 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		const body = await parseBody(request, allowedDomainCreateBody);
 		if (isParseError(body)) return body;
 
-		// Role is already validated as RoleLevel by Zod schema
-		const defaultRole = body.defaultRole;
+		const visitorAuth = isVisitorAuthConfigured(emdash.config);
+		// Role is already validated as RoleLevel by Zod schema.
+		// In managed visitor-auth mode, self-signup is strictly capped at SUBSCRIBER.
+		const defaultRole = visitorAuth ? Role.SUBSCRIBER : body.defaultRole;
+		if (visitorAuth && body.defaultRole !== undefined && body.defaultRole > Role.SUBSCRIBER) {
+			return apiError(
+				"FORBIDDEN_ROLE",
+				"Visitor self-signup domains are restricted to the Subscriber role",
+				400,
+			);
+		}
 
-		// Validate domain format (no protocol, just domain)
+		// Validate domain format (no protocol, just domain; `*` allowed in visitor-auth mode)
 		const cleanDomain = body.domain.toLowerCase().trim();
-		if (!DOMAIN_REGEX.test(cleanDomain)) {
+		const isValidDomain = (visitorAuth && cleanDomain === "*") || DOMAIN_REGEX.test(cleanDomain);
+		if (!isValidDomain) {
 			return apiError("VALIDATION_ERROR", "Invalid domain format", 400);
 		}
 

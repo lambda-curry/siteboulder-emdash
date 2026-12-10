@@ -32,6 +32,7 @@ const handleRequest: APIRoute = async ({ params, request, locals, cache }) => {
 		path: `/${path}`,
 		request,
 		user,
+		authKind: locals.authKind,
 		tokenScopes: locals.tokenScopes,
 		invalidateContentCache: cache?.enabled ? (tags) => cache.invalidate({ tags }) : undefined,
 	});

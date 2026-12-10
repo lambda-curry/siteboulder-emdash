@@ -38,6 +38,8 @@ export function Settings() {
 	const { locale, setLocale } = useLocale();
 	const showSecuritySettings = manifest?.authMode === "passkey";
 	const isAdmin = (currentUser?.role ?? 0) >= 50;
+	const showAllowedDomainsSettings =
+		isAdmin && (showSecuritySettings || manifest?.visitorAuthEnabled === true);
 	const showMediaUsageSettings = isAdmin;
 	const selectedLocale = SUPPORTED_LOCALES.find((option) => option.code === locale) ?? null;
 
@@ -82,15 +84,17 @@ export function Settings() {
 					</SettingsSection>
 				) : null}
 
-				{showSecuritySettings && (
+				{(showSecuritySettings || showAllowedDomainsSettings) && (
 					<SettingsSection title={t`Security Settings`}>
-						<SettingsNavRow
-							to="/settings/security"
-							icon={<Shield className="h-5 w-5" />}
-							title={t`Security`}
-							description={t`Manage your passkeys and authentication`}
-						/>
-						{isAdmin ? (
+						{showSecuritySettings ? (
+							<SettingsNavRow
+								to="/settings/security"
+								icon={<Shield className="h-5 w-5" />}
+								title={t`Security`}
+								description={t`Manage your passkeys and authentication`}
+							/>
+						) : null}
+						{showAllowedDomainsSettings ? (
 							<SettingsNavRow
 								to="/settings/allowed-domains"
 								icon={<Globe className="h-5 w-5" />}

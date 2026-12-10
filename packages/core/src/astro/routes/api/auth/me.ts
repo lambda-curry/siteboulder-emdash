@@ -65,6 +65,10 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		return apiError("NOT_AUTHENTICATED", "Not authenticated", 401);
 	}
 
+	if (locals.authKind === "visitor") {
+		return apiError("FORBIDDEN", "Visitor accounts cannot modify CMS preferences", 403);
+	}
+
 	if (!emdash) return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);
 
 	const body = await parseBody(request, authMeActionBody);

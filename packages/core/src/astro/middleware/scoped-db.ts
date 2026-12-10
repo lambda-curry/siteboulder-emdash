@@ -37,10 +37,12 @@ interface ScopedDbLifecycle {
 export function requestEndedAuthenticated(
 	isAuthenticated: boolean,
 	cookies: { headers(): Iterable<string> },
+	sessionCookieName = "astro-session",
 ): boolean {
 	if (isAuthenticated) return true;
+	const configuredPrefix = `${sessionCookieName}=`;
 	for (const header of cookies.headers()) {
-		if (header.startsWith("astro-session=")) return true;
+		if (header.startsWith("astro-session=") || header.startsWith(configuredPrefix)) return true;
 	}
 	return false;
 }

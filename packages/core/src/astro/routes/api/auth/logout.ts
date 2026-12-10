@@ -5,16 +5,38 @@
  */
 
 import type { APIRoute } from "astro";
+// @ts-ignore - virtual module
+import virtualConfig from "virtual:emdash/config";
+import {
+	getIngressContext as virtualGetIngressContext,
+	revokeSession as virtualRevokeSession,
+} from "virtual:emdash/visitor-auth";
 
 export const prerender = false;
 
 import { apiSuccess, handleError } from "#api/error.js";
 import { isSafeRedirect } from "#api/redirect.js";
+import { isVisitorAuthConfigured } from "#auth/visitor-auth.js";
 
-export const POST: APIRoute = async ({ session, url }) => {
+export const POST: APIRoute = async ({ session, url, cookies, locals }) => {
 	try {
-		// Destroy session
-		if (session) {
+		if (isVisitorAuthConfigured(locals?.emdash?.config)) {
+			const cookieName = virtualConfig?.sessionCookieName ?? "__Host-sbo-session";
+			const oldSessionId =
+				virtualGetIngressContext?.()?.visitorSessionId ?? cookies.get(cookieName)?.value ?? null;
+			if (oldSessionId && typeof virtualRevokeSession === "function") {
+				// Await durable D1 tombstone revocation BEFORE clearing the cookie.
+				// Any storage error propagates as a 500 instead of silently returning 200.
+				await virtualRevokeSession(oldSessionId);
+			}
+			// Clear the cookie directly without dirtying AstroSession so finalize() is a no-op.
+			cookies.delete(cookieName, {
+				httpOnly: true,
+				secure: true,
+				sameSite: "lax",
+				path: "/",
+			});
+		} else if (session) {
 			session.destroy();
 		}
 

@@ -10,11 +10,21 @@ import { getMagicLinkEmailStrings } from "@emdash-cms/admin/locales/emails";
 import { Role, sendMagicLink, type MagicLinkConfig } from "@emdash-cms/auth";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
 import type { APIRoute } from "astro";
+import {
+	getAuthMailGrant as virtualGetAuthMailGrant,
+	sendAuthEmail as virtualSendAuthEmail,
+} from "virtual:emdash/visitor-auth";
 
 import { resolveEmailLocale } from "#api/email-locale.js";
 import { apiError, apiSuccess, handleError } from "#api/error.js";
 import { resolveSiteTitle } from "#api/site-title.js";
 import { getSiteBaseUrl } from "#api/site-url.js";
+import {
+	isEligibleVisitorUser,
+	isVisitorAuthActive,
+	isVisitorAuthConfigured,
+	visitorAuthUnavailableError,
+} from "#auth/visitor-auth.js";
 import { OptionsRepository } from "#db/repositories/options.js";
 
 export const prerender = false;
@@ -36,6 +46,11 @@ export const POST: APIRoute = async ({ request, params, locals }) => {
 		return apiError("VALIDATION_ERROR", "User ID required", 400);
 	}
 
+	const visitorAuth = isVisitorAuthConfigured(emdash.config);
+	if (visitorAuth && !isVisitorAuthActive(emdash.config)) {
+		return visitorAuthUnavailableError();
+	}
+
 	try {
 		const adapter = createKyselyAdapter(emdash.db);
 
@@ -43,6 +58,52 @@ export const POST: APIRoute = async ({ request, params, locals }) => {
 		const targetUser = await adapter.getUserById(id);
 		if (!targetUser) {
 			return apiError("NOT_FOUND", "User not found", 404);
+		}
+
+		if (visitorAuth) {
+			if (!(await isEligibleVisitorUser(adapter, targetUser))) {
+				return apiError(
+					"FORBIDDEN",
+					"Recovery links can only be sent to active visitor Subscriber accounts",
+					403,
+				);
+			}
+			const expectedPath = new URL(request.url).pathname;
+			const mailGrant = virtualGetAuthMailGrant?.(expectedPath) ?? null;
+			const sendEmail = virtualSendAuthEmail;
+			if (!mailGrant || typeof sendEmail !== "function") {
+				return apiError(
+					"EMAIL_NOT_CONFIGURED",
+					"Managed visitor auth email is unavailable for this request.",
+					503,
+				);
+			}
+
+			const options = new OptionsRepository(emdash.db);
+			const siteOptions = await options.getMany<string>([
+				"site:title",
+				"emdash:site_title",
+				"emdash:locale",
+			]);
+			const siteName =
+				resolveSiteTitle(siteOptions.get("site:title"), siteOptions.get("emdash:site_title")) ??
+				"EmDash";
+			const emailLocale = resolveEmailLocale(siteOptions.get("emdash:locale"), request);
+
+			await sendMagicLink(
+				{
+					baseUrl: emdash.config.visitorAuth!.publicOrigin!,
+					siteName,
+					emailLocale,
+					isUserEligible: (candidate) => isEligibleVisitorUser(adapter, candidate),
+					sendStructuredEmail: (payload) => sendEmail(payload, mailGrant),
+				},
+				adapter,
+				targetUser.email,
+				"recovery",
+			);
+
+			return apiSuccess({ success: true, message: "Recovery link sent" });
 		}
 
 		// Check if email pipeline is available

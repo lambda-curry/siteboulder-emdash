@@ -18,9 +18,20 @@ import { getPublicOrigin } from "#api/public-url.js";
 import { passkeyOptionsBody } from "#api/schemas.js";
 import { getSiteTitle } from "#api/site-title.js";
 import { createChallengeStore, cleanupExpiredChallenges } from "#auth/challenge-store.js";
-import { getPasskeyConfig } from "#auth/passkey-config.js";
-import { checkRateLimit, getClientNetwork, rateLimitResponse } from "#auth/rate-limit.js";
+import { getPasskeyConfig, getVisitorPasskeyConfig } from "#auth/passkey-config.js";
+import {
+	checkRateLimit,
+	checkRateLimitWithFallback,
+	getClientNetwork,
+	rateLimitResponse,
+} from "#auth/rate-limit.js";
 import { getTrustedProxyHeaders } from "#auth/trusted-proxy.js";
+import {
+	getAuthoritativeClientIpHeaders,
+	isVisitorAuthActive,
+	isVisitorAuthConfigured,
+	visitorAuthUnavailableError,
+} from "#auth/visitor-auth.js";
 import { OptionsRepository } from "#db/repositories/options.js";
 
 import { after } from "../../../../../after.js";
@@ -30,6 +41,11 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
 	if (!emdash?.db) {
 		return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);
+	}
+
+	const visitorAuth = isVisitorAuthConfigured(emdash.config);
+	if (visitorAuth && !isVisitorAuthActive(emdash.config)) {
+		return visitorAuthUnavailableError();
 	}
 
 	try {
@@ -47,8 +63,17 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		if (isParseError(body)) return body;
 
 		// Rate limit: 10 requests per 60 seconds per IP
-		const client = getClientNetwork(request, getTrustedProxyHeaders(emdash.config));
-		const rateLimit = await checkRateLimit(emdash.db, client, "passkey/options", 10, 60);
+		const client = getClientNetwork(
+			request,
+			getTrustedProxyHeaders(emdash.config),
+			getAuthoritativeClientIpHeaders(emdash.config),
+		);
+		const rateLimit = visitorAuth
+			? await checkRateLimitWithFallback(emdash.db, client, "passkey/options", 10, 60, {
+					unknownIpMax: 10,
+					siteGlobalMax: 120,
+				})
+			: await checkRateLimit(emdash.db, client, "passkey/options", 10, 60);
 		if (!rateLimit.allowed) {
 			return rateLimitResponse(60);
 		}
@@ -57,8 +82,10 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		const url = new URL(request.url);
 		const options = new OptionsRepository(emdash.db);
 		const siteName = await getSiteTitle(options);
-		const siteUrl = getPublicOrigin(url, emdash?.config);
-		const passkeyConfig = getPasskeyConfig(url, siteName, siteUrl);
+		const passkeyConfig = visitorAuth
+			? getVisitorPasskeyConfig(emdash.config.visitorAuth?.publicOrigin, siteName)
+			: getPasskeyConfig(url, siteName, getPublicOrigin(url, emdash?.config));
+		if (!passkeyConfig) return visitorAuthUnavailableError();
 
 		// Generate authentication options
 		const challengeStore = createChallengeStore(emdash.db);

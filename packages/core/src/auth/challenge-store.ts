@@ -4,13 +4,14 @@
  * Stores WebAuthn challenges in a dedicated table with automatic expiration.
  */
 
-import type { ChallengeStore, ChallengeData } from "@emdash-cms/auth/passkey";
+import type { AtomicChallengeStore, ChallengeData, ChallengeStore } from "@emdash-cms/auth/passkey";
 import type { Kysely } from "kysely";
 
 import type { Database } from "../database/types.js";
 
-export function createChallengeStore(db: Kysely<Database>): ChallengeStore {
+export function createChallengeStore(db: Kysely<Database>): ChallengeStore & AtomicChallengeStore {
 	return {
+		atomic: true,
 		async set(challenge: string, data: ChallengeData): Promise<void> {
 			const expiresAt = new Date(data.expiresAt).toISOString();
 
@@ -49,6 +50,30 @@ export function createChallengeStore(db: Kysely<Database>): ChallengeStore {
 			if (expiresAt < Date.now()) {
 				// Expired, delete and return null
 				await this.delete(challenge);
+				return null;
+			}
+
+			return {
+				type: row.type === "registration" ? "registration" : "authentication",
+				userId: row.user_id ?? undefined,
+				expiresAt,
+				...(row.data === null ? {} : { context: row.data }),
+			};
+		},
+
+		async consume(challenge: string): Promise<ChallengeData | null> {
+			// Single atomic DELETE ... RETURNING * guarantees concurrent
+			// verification requests cannot both redeem the same challenge.
+			const row = await db
+				.deleteFrom("auth_challenges")
+				.where("challenge", "=", challenge)
+				.returningAll()
+				.executeTakeFirst();
+
+			if (!row) return null;
+
+			const expiresAt = new Date(row.expires_at).getTime();
+			if (expiresAt < Date.now()) {
 				return null;
 			}
 

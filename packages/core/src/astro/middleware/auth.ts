@@ -21,6 +21,10 @@ import { authenticate as virtualAuthenticate } from "virtual:emdash/auth";
 import { devServer } from "virtual:emdash/build";
 // @ts-ignore - virtual module
 import virtualConfig from "virtual:emdash/config";
+import {
+	getIngressContext as virtualGetIngressContext,
+	readSessionUserId as virtualReadSessionUserId,
+} from "virtual:emdash/visitor-auth";
 
 import { checkPublicCsrf } from "../../api/csrf.js";
 import { apiError } from "../../api/error.js";
@@ -40,6 +44,7 @@ import { hasScope, TRANSFER_SCOPES } from "../../auth/api-tokens.js";
 import { getAuthMode, type ExternalAuthMode } from "../../auth/mode.js";
 import { startUserSession } from "../../auth/start-user-session.js";
 import type { AuthResult, ExternalAuthConfig } from "../../auth/types.js";
+import { isEligibleVisitorUser, isVisitorAuthActive } from "../../auth/visitor-auth.js";
 import { getRegistryConfigInput } from "../../registry/config.js";
 import { resolveSessionUser } from "../session-user.js";
 import type { EmDashHandlers } from "../types.js";
@@ -49,6 +54,8 @@ declare global {
 	namespace App {
 		interface Locals {
 			user?: User;
+			/** How `locals.user` was authenticated on this request. */
+			authKind?: "external" | "bearer" | "visitor" | "passkey";
 			/** Token scopes when authenticated via API token or OAuth token. Undefined for session auth. */
 			tokenScopes?: string[];
 			/** Id of the API or OAuth token the request authenticated with. Undefined for session auth. */
@@ -247,7 +254,11 @@ export const onRequest = defineMiddleware(async (context, next) => {
 			isUnsafeMethod(method) &&
 			!isCsrfExemptPublicRoute(pathname) // OAuth protocol endpoints — cross-origin by design
 		) {
-			const publicOrigin = getPublicOrigin(url, context.locals.emdash?.config);
+			const isNativeAdmin = context.request.headers.get("x-siteboulder-native-admin") === "1";
+			const publicOrigin =
+				!isNativeAdmin && isVisitorAuthActive(context.locals.emdash?.config)
+					? context.locals.emdash!.config.visitorAuth!.publicOrigin!
+					: getPublicOrigin(url, context.locals.emdash?.config);
 			const csrfError = checkPublicCsrf(context.request, url, publicOrigin);
 			if (csrfError) return csrfError;
 		}
@@ -287,7 +298,11 @@ export const onRequest = defineMiddleware(async (context, next) => {
 	if (isPluginRoute) {
 		const method = context.request.method.toUpperCase();
 		if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
-			const publicOrigin = getPublicOrigin(url, context.locals.emdash?.config);
+			const isNativeAdmin = context.request.headers.get("x-siteboulder-native-admin") === "1";
+			const publicOrigin =
+				!isNativeAdmin && isVisitorAuthActive(context.locals.emdash?.config)
+					? context.locals.emdash!.config.visitorAuth!.publicOrigin!
+					: getPublicOrigin(url, context.locals.emdash?.config);
 			const csrfError = checkPublicCsrf(context.request, url, publicOrigin);
 			if (csrfError) return csrfError;
 		}
@@ -430,6 +445,38 @@ export const onRequest = defineMiddleware(async (context, next) => {
  * Auth handling for /_emdash routes. Returns a Response from either
  * an auth error/redirect or the downstream route handler.
  */
+async function resolveVisitorSessionUser(
+	context: Parameters<Parameters<typeof defineMiddleware>[0]>[0],
+	emdash: EmDashHandlers | undefined,
+): Promise<User | null> {
+	if (!emdash?.db || context.isPrerendered || !isVisitorAuthActive(emdash.config)) return null;
+	if (context.request.headers.get("x-siteboulder-native-admin") === "1") return null;
+
+	const ingress = virtualGetIngressContext?.();
+	let userId: string | null = null;
+	if (ingress?.visitorSessionId && typeof virtualReadSessionUserId === "function") {
+		userId = await virtualReadSessionUserId(ingress.visitorSessionId);
+	} else if (!ingress) {
+		// Direct unit-test / local-dev fallback when no outer Worker boundary ran.
+		const sessionUser = await resolveSessionUser(context.session);
+		userId = sessionUser?.id ?? null;
+	}
+	if (!userId) return null;
+
+	const adapter = createKyselyAdapter(emdash.db);
+	const user = await adapter.getUserById(userId);
+	if (!(await isEligibleVisitorUser(adapter, user))) {
+		return null;
+	}
+	return user;
+}
+
+const VISITOR_AUTH_API_ROUTES = new Set([
+	"/_emdash/api/auth/me",
+	"/_emdash/api/auth/passkey",
+	"/_emdash/api/auth/logout",
+]);
+
 async function handleEmDashAuth(
 	context: Parameters<Parameters<typeof defineMiddleware>[0]>[0],
 	next: Parameters<Parameters<typeof defineMiddleware>[0]>[1],
@@ -464,7 +511,48 @@ async function handleEmDashAuth(
 			return handlePasskeyAuth(context, next, emdash, isApiRoute);
 		}
 
-		// External auth provider (Cloudflare Access, etc.)
+		// When managed visitorAuth coexists with subject-mode CMS SSO, allow ONLY
+		// the exact visitor-authenticated auth API endpoints on non-native-admin
+		// requests (never admin UI, CMS APIs, snapshot, or MCP).
+		const exactPathname = stripTrailingSlash(pathname);
+		const method = context.request.method.toUpperCase();
+		const isNativeAdmin = context.request.headers.get("x-siteboulder-native-admin") === "1";
+		if (
+			!isNativeAdmin &&
+			isSubjectIdentityMode(authMode.config) &&
+			isVisitorAuthActive(emdash.config) &&
+			VISITOR_AUTH_API_ROUTES.has(exactPathname)
+		) {
+			if (exactPathname === "/_emdash/api/auth/logout" && method === "POST") {
+				try {
+					const visitor = await resolveVisitorSessionUser(context, emdash);
+					if (visitor) {
+						locals.user = visitor;
+						locals.authKind = "visitor";
+					}
+				} catch {
+					// Logout still proceeds to revoke the session ID from the outer boundary.
+				}
+				return next();
+			}
+			if (method !== "GET" && method !== "HEAD") {
+				return apiError("METHOD_NOT_ALLOWED", "Method not allowed", 405);
+			}
+			try {
+				const visitor = await resolveVisitorSessionUser(context, emdash);
+				if (!visitor) {
+					return apiError("NOT_AUTHENTICATED", "Not authenticated", 401);
+				}
+				locals.user = visitor;
+				locals.authKind = "visitor";
+				return next();
+			} catch (error) {
+				console.error("[visitor-auth] session resolution error:", error);
+				return apiError("AUTH_ERROR", "Authentication check failed", 500);
+			}
+		}
+
+		// External auth provider (Cloudflare Access, Site Boulder CMS SSO, etc.)
 		return handleExternalAuth(context, next, emdash, authMode, isApiRoute);
 	}
 
@@ -520,14 +608,40 @@ async function handlePluginRouteAuth(
 	}
 
 	const authMode = getAuthMode(emdash?.config);
-	// Public plugin routes can be called by anyone. Do not infer a logged-in
-	// editor from a stale EmDash session in managed subject-identity mode.
+	const isNativeAdmin = context.request.headers.get("x-siteboulder-native-admin") === "1";
 	if (
 		authMode.type === "external" &&
-		!import.meta.env.DEV &&
-		isSubjectIdentityMode(authMode.config) &&
-		isPublicPluginApiRoute(pathname, emdash)
+		!(import.meta.env.DEV && devServer) &&
+		isSubjectIdentityMode(authMode.config)
 	) {
+		if (isNativeAdmin) {
+			if (isPublicPluginApiRoute(pathname, emdash)) {
+				return next();
+			}
+			if (emdash) {
+				return handleExternalAuth(context, next, emdash, authMode, true);
+			}
+			return next();
+		}
+		if (isVisitorAuthActive(emdash?.config)) {
+			try {
+				const visitor = await resolveVisitorSessionUser(context, emdash);
+				if (visitor) {
+					locals.user = visitor;
+					locals.authKind = "visitor";
+				}
+			} catch (error) {
+				console.error("Plugin route visitor session auth error:", error);
+			}
+			return next();
+		}
+		// Legacy behavior without visitorAuth: public routes stay anonymous, private routes use external auth.
+		if (isPublicPluginApiRoute(pathname, emdash)) {
+			return next();
+		}
+		if (emdash) {
+			return handleExternalAuth(context, next, emdash, authMode, true);
+		}
 		return next();
 	}
 	if (
@@ -583,7 +697,25 @@ async function handlePublicRouteAuth(
 	// already-linked user so visual editing works on public pages.
 	const mode = getAuthMode(context.locals.emdash?.config);
 	if (mode.type === "external" && !import.meta.env.DEV && isSubjectIdentityMode(mode.config)) {
-		await identifyLinkedSubject(context, mode);
+		const isNativeAdmin = context.request.headers.get("x-siteboulder-native-admin") === "1";
+		const ingress = virtualGetIngressContext?.();
+		if (isNativeAdmin || ingress?.cmsToken || ingress?.cmsAssertion) {
+			await identifyLinkedSubject(context, mode);
+			return next();
+		}
+		if (isVisitorAuthActive(context.locals.emdash?.config)) {
+			try {
+				const visitor = await resolveVisitorSessionUser(context, context.locals.emdash);
+				if (visitor) {
+					context.locals.user = visitor;
+					context.locals.authKind = "visitor";
+				}
+			} catch {
+				// Silently continue — public page renders anonymously on transient lookup errors
+			}
+		} else {
+			await identifyLinkedSubject(context, mode);
+		}
 		return next();
 	}
 	if (
@@ -875,19 +1007,16 @@ async function handleExternalAuth(
 
 		// Set user in locals
 		locals.user = user;
+		locals.authKind = "external";
 
-		// Persist to session so public pages can identify the user
-		// (external auth headers are only verified on /_emdash routes).
-		// Astro marks the session dirty on every set(), and a dirty session is
-		// written to the store at the end of the request. Skip the set when the
-		// stored id already matches, or each request costs a session-store write
-		// (a KV put on Cloudflare, which also rate-limits writes to one key).
-		// A site without a session store has nothing to persist; reading
-		// `context.session` there only logs Astro's missing-store warning.
-		const session = virtualConfig?.sessionEnabled === false ? undefined : context.session;
-		if (session) {
-			const sessionUser = await resolveSessionUser(session);
-			if (sessionUser?.id !== user.id) await startUserSession(emdash.db, session, user.id);
+		// Subject-identity mode verifies the external assertion on every request
+		// and NEVER persists a platform manager into Astro's visitor session store.
+		if (!subjectIdentity) {
+			const session = virtualConfig?.sessionEnabled === false ? undefined : context.session;
+			if (session) {
+				const sessionUser = await resolveSessionUser(session);
+				if (sessionUser?.id !== user.id) await startUserSession(emdash.db, session, user.id);
+			}
 		}
 	} catch (error) {
 		console.error("[external-auth] User lookup error:", error);
@@ -912,7 +1041,8 @@ async function handleExternalAuth(
 async function handleBearerAuth(
 	context: Parameters<Parameters<typeof defineMiddleware>[0]>[0],
 ): Promise<"authenticated" | "invalid" | "none"> {
-	const authHeader = context.request.headers.get("Authorization");
+	const authHeader =
+		virtualGetIngressContext?.()?.authorization ?? context.request.headers.get("Authorization");
 	if (!authHeader?.startsWith("Bearer ")) return "none";
 
 	const token = authHeader.slice(7);
@@ -978,6 +1108,7 @@ async function handleBearerAuth(
 
 	// Set user and scopes on locals
 	locals.user = user;
+	locals.authKind = "bearer";
 	locals.tokenScopes = resolved.scopes;
 	locals.tokenId = resolved.tokenId;
 

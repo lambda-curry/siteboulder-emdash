@@ -34,6 +34,8 @@ const virtualStubs: Record<string, string> = {
 	// `devServer` is true so dev-only route handlers stay reachable, matching
 	// Vitest's default `import.meta.env.DEV`.
 	"virtual:emdash/build": "export const buildTime = 0; export const devServer = true;",
+	"virtual:emdash/visitor-auth":
+		"export const sendAuthEmail = undefined; export const getAuthMailGrant = undefined; export const getIngressContext = undefined; export const getVisualActionToken = undefined; export const getQueryToken = undefined; export const consumeAuthPostBody = undefined; export const readSessionUserId = undefined; export const persistSession = undefined; export const revokeSession = undefined;",
 };
 
 export default defineConfig({

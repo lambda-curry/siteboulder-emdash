@@ -189,6 +189,11 @@ export interface EmDashManifest {
 	 */
 	providerManagedName?: boolean;
 	/**
+	 * Whether managed visitor authentication is configured alongside external
+	 * CMS authentication, allowing admins to manage visitor self-signup rules.
+	 */
+	visitorAuthEnabled?: boolean;
+	/**
 	 * Whether self-signup is enabled (at least one allowed domain is active).
 	 * Used by the login page to conditionally show the "Sign up" link.
 	 */

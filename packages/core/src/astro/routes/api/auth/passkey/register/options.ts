@@ -9,7 +9,7 @@ import type { APIRoute } from "astro";
 export const prerender = false;
 
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
-import { generateRegistrationOptions } from "@emdash-cms/auth/passkey";
+import { bindChallengeContext, generateRegistrationOptions } from "@emdash-cms/auth/passkey";
 
 import { apiError, apiSuccess, handleError } from "#api/error.js";
 import { isParseError, parseOptionalBody } from "#api/parse.js";
@@ -18,6 +18,7 @@ import { passkeyRegisterOptionsBody } from "#api/schemas.js";
 import { getSiteTitle } from "#api/site-title.js";
 import { createChallengeStore } from "#auth/challenge-store.js";
 import { getPasskeyConfig } from "#auth/passkey-config.js";
+import { isVisitorAuthConfigured, PASSKEY_REGISTER_CONTEXT } from "#auth/visitor-auth.js";
 import { OptionsRepository } from "#db/repositories/options.js";
 
 const MAX_PASSKEYS = 10;
@@ -27,6 +28,14 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
 	if (!emdash?.db) {
 		return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);
+	}
+
+	if (locals.authKind === "visitor" || isVisitorAuthConfigured(emdash.config)) {
+		return apiError(
+			"FORBIDDEN",
+			"Signed-in passkey enrollment is not enabled in visitor authentication mode",
+			403,
+		);
 	}
 
 	// Require authentication
@@ -57,13 +66,17 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		const siteUrl = getPublicOrigin(url, emdash?.config);
 		const passkeyConfig = getPasskeyConfig(url, siteName, siteUrl);
 
-		// Generate registration options
+		// Generate registration options bound to this authenticated user
 		const challengeStore = createChallengeStore(emdash.db);
 		const registrationOptions = await generateRegistrationOptions(
 			passkeyConfig,
 			{ id: user.id, email: user.email, name: user.name },
 			existingCredentials,
 			challengeStore,
+			bindChallengeContext(PASSKEY_REGISTER_CONTEXT, {
+				op: "passkey_register",
+				userId: user.id,
+			}),
 		);
 
 		// Store the passkey name in the challenge metadata if provided

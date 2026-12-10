@@ -54,8 +54,9 @@ export function DomainRemovalMessage({ domain }: { domain: string }) {
 
 const DOMAIN_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9-]*(\.[a-zA-Z0-9-]+)+$/;
 
-function domainProblem(domain: string): MessageDescriptor | undefined {
+function domainProblem(domain: string, allowWildcard = false): MessageDescriptor | undefined {
 	if (!domain) return msg`Enter a domain.`;
+	if (allowWildcard && domain === "*") return undefined;
 	if (!DOMAIN_PATTERN.test(domain)) return msg`Enter a domain such as example.com.`;
 	return undefined;
 }
@@ -80,6 +81,15 @@ export function AllowedDomainsSettings() {
 	});
 
 	const isExternalAuth = manifest?.authMode && manifest.authMode !== "passkey";
+	const visitorAuthOnly = Boolean(isExternalAuth && manifest?.visitorAuthEnabled);
+	const blockedByExternalAuth = Boolean(isExternalAuth && !manifest?.visitorAuthEnabled);
+	const availableRoles = visitorAuthOnly
+		? signupRoles.filter((role) => role.value === 10)
+		: signupRoles;
+	const availableRoleItems = visitorAuthOnly
+		? Object.fromEntries(availableRoles.map((role) => [String(role.value), role.label]))
+		: signupRoleItems;
+	const effectiveNewRole = visitorAuthOnly ? 10 : newRole;
 
 	const {
 		data: domains,
@@ -88,7 +98,7 @@ export function AllowedDomainsSettings() {
 	} = useQuery({
 		queryKey: ["allowed-domains"],
 		queryFn: fetchAllowedDomains,
-		enabled: !isExternalAuth && !manifestLoading,
+		enabled: !blockedByExternalAuth && !manifestLoading,
 	});
 
 	const createMutation = useMutation({
@@ -132,7 +142,7 @@ export function AllowedDomainsSettings() {
 	const takenDomain = useTakenValue(normalizedNewDomain);
 	const newDomainProblem = takenDomain.isTaken
 		? msg`This domain is already in the list. Enter a different one.`
-		: domainProblem(normalizedNewDomain);
+		: domainProblem(normalizedNewDomain, visitorAuthOnly);
 	const newDomainError = addSubmitted && newDomainProblem ? t(newDomainProblem) : undefined;
 
 	const resetAddForm = () => {
@@ -174,7 +184,7 @@ export function AllowedDomainsSettings() {
 			revealErrors(form, () => setAddSubmitted(true));
 			return;
 		}
-		addDomain({ domain: normalizedNewDomain, defaultRole: newRole }, form);
+		addDomain({ domain: normalizedNewDomain, defaultRole: effectiveNewRole }, form);
 	};
 
 	const handleToggleEnabled = (domain: AllowedDomain) => {
@@ -233,7 +243,7 @@ export function AllowedDomainsSettings() {
 		);
 	}
 
-	if (isExternalAuth) {
+	if (blockedByExternalAuth) {
 		return (
 			<SettingsFrame title={title} description={description}>
 				<Banner
@@ -319,19 +329,21 @@ export function AllowedDomainsSettings() {
 									</div>
 								</div>
 								<div className="flex shrink-0 self-end items-center gap-1 sm:self-center">
-									<Button
-										variant="ghost"
-										shape="square"
-										onClick={() => {
-											updateMutation.reset();
-											setEditRole(domain.defaultRole);
-											setEditingDomain(domain);
-										}}
-										disabled={updateMutation.isPending}
-										aria-label={t`Edit ${domain.domain}`}
-									>
-										<Pencil className="h-4 w-4" />
-									</Button>
+									{!visitorAuthOnly ? (
+										<Button
+											variant="ghost"
+											shape="square"
+											onClick={() => {
+												updateMutation.reset();
+												setEditRole(domain.defaultRole);
+												setEditingDomain(domain);
+											}}
+											disabled={updateMutation.isPending}
+											aria-label={t`Edit ${domain.domain}`}
+										>
+											<Pencil className="h-4 w-4" />
+										</Button>
+									) : null}
 									<Button
 										variant="ghost"
 										shape="square"
@@ -360,7 +372,7 @@ export function AllowedDomainsSettings() {
 								<Input
 									dir="ltr"
 									label={t`Domain`}
-									placeholder={t`example.com`}
+									placeholder={visitorAuthOnly ? "*" : t`example.com`}
 									value={newDomain}
 									onChange={(event) => setNewDomain(event.target.value)}
 									required
@@ -369,11 +381,12 @@ export function AllowedDomainsSettings() {
 								/>
 								<Select
 									label={t`Default Role`}
-									value={String(newRole)}
+									value={String(effectiveNewRole)}
 									onValueChange={(value) => value !== null && setNewRole(Number(value))}
-									items={signupRoleItems}
+									items={availableRoleItems}
+									disabled={visitorAuthOnly}
 								>
-									{signupRoles.map((role) => (
+									{availableRoles.map((role) => (
 										<Select.Option key={role.value} value={String(role.value)}>
 											{role.label}
 										</Select.Option>

@@ -19,6 +19,7 @@ import { getSiteTitle } from "#api/site-title.js";
 import { getConfiguredAllowedOrigins, validateAllowedOrigins } from "#auth/allowed-origins.js";
 import { createChallengeStore } from "#auth/challenge-store.js";
 import { getPasskeyConfig } from "#auth/passkey-config.js";
+import { isVisitorAuthConfigured, PASSKEY_REGISTER_CONTEXT } from "#auth/visitor-auth.js";
 import { OptionsRepository } from "#db/repositories/options.js";
 
 const MAX_PASSKEYS = 10;
@@ -37,6 +38,14 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
 	if (!emdash?.db) {
 		return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);
+	}
+
+	if (locals.authKind === "visitor" || isVisitorAuthConfigured(emdash.config)) {
+		return apiError(
+			"FORBIDDEN",
+			"Signed-in passkey enrollment is not enabled in visitor authentication mode",
+			403,
+		);
 	}
 
 	// Require authentication
@@ -68,13 +77,17 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		);
 		const passkeyConfig = getPasskeyConfig(url, siteName, siteUrl, allowedOrigins);
 
-		// Verify the registration response
+		// Atomically consume and verify the user-bound registration challenge
 		const challengeStore = createChallengeStore(emdash.db);
 		const verified = await verifyRegistrationResponse(
 			passkeyConfig,
 			body.credential,
 			challengeStore,
+			PASSKEY_REGISTER_CONTEXT,
 		);
+		if (verified.challengeContext.userId !== user.id) {
+			return apiError("CHALLENGE_MISMATCH", "Registration challenge does not match user", 403);
+		}
 
 		// Get passkey name - prefer body.name, then check stored pending name
 		let passKeyName: string | undefined = body.name ?? undefined;

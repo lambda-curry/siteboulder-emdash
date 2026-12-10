@@ -20,6 +20,7 @@ import { defineMiddleware } from "astro:middleware";
 import type { Kysely } from "kysely";
 // @ts-ignore - virtual module
 import virtualConfig from "virtual:emdash/config";
+import { getIngressContext as virtualGetIngressContext } from "virtual:emdash/visitor-auth";
 
 import { stripBasePath } from "#api/public-url.js";
 import { resolveSecretsCached } from "#config/secrets.js";
@@ -76,9 +77,12 @@ function optOutOfRouteCache(cache: RouteCache): void {
 async function verifyPreview(
 	db: Kysely<Database>,
 	url: URL,
+	extractedToken?: string | null,
 ): Promise<{ collection: string; id: string } | undefined> {
 	const { previewSecret } = await resolveSecretsCached(db);
-	const result = await verifyPreviewToken({ url, secret: previewSecret });
+	const effectiveUrl = extractedToken ? new URL(url.href) : url;
+	if (extractedToken) effectiveUrl.searchParams.set("_preview", extractedToken);
+	const result = await verifyPreviewToken({ url: effectiveUrl, secret: previewSecret });
 	return result.valid ? parseContentId(result.payload.cid) : undefined;
 }
 
@@ -323,8 +327,12 @@ export const onRequest = defineMiddleware(async (context, next) => {
 	}
 
 	// Fast path: check for CMS signals before doing any work
-	const hasEditCookie = !context.isPrerendered && cookies.get("emdash-edit-mode")?.value === "true";
-	const hasPreviewToken = url.searchParams.has("_preview");
+	const ingress = virtualGetIngressContext?.();
+	const hasEditCookie =
+		Boolean(ingress?.editMode) ||
+		(!context.isPrerendered && cookies.get("emdash-edit-mode")?.value === "true");
+	const extractedPreviewToken = ingress?.previewToken ?? null;
+	const hasPreviewToken = Boolean(extractedPreviewToken) || url.searchParams.has("_preview");
 	// `_edit` requests a fresh (never cached) editor render; only meaningful in
 	// client toolbar mode where public HTML is otherwise identical for everyone.
 	const hasEditParam = toolbarMode === "client" && url.searchParams.has(EDIT_PARAM);
@@ -377,7 +385,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
 	if (hasPreviewToken) {
 		const db = context.locals.emdash?.db;
 		if (db) {
-			preview = await verifyPreview(db, url);
+			preview = await verifyPreview(db, url, extractedPreviewToken);
 		} else {
 			console.warn(
 				"[emdash] Preview token present but EmDash runtime not initialized; preview disabled.",

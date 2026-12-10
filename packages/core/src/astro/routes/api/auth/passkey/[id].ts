@@ -13,6 +13,7 @@ import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
 import { apiError, apiSuccess, handleError } from "#api/error.js";
 import { isParseError, parseBody } from "#api/parse.js";
 import { passkeyRenameBody } from "#api/schemas.js";
+import { isVisitorAuthConfigured } from "#auth/visitor-auth.js";
 
 interface PasskeyResponse {
 	id: string;
@@ -32,6 +33,14 @@ export const PATCH: APIRoute = async ({ params, request, locals }) => {
 
 	if (!emdash?.db) {
 		return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);
+	}
+
+	if (locals.authKind === "visitor" || isVisitorAuthConfigured(emdash.config)) {
+		return apiError(
+			"FORBIDDEN",
+			"Passkey modification is not enabled in visitor authentication mode",
+			403,
+		);
 	}
 
 	// Require authentication
@@ -86,6 +95,14 @@ export const DELETE: APIRoute = async ({ params, locals }) => {
 
 	if (!emdash?.db) {
 		return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);
+	}
+
+	if (locals.authKind === "visitor" || isVisitorAuthConfigured(emdash.config)) {
+		return apiError(
+			"FORBIDDEN",
+			"Passkey modification is not enabled in visitor authentication mode",
+			403,
+		);
 	}
 
 	// Require authentication

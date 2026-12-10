@@ -53,7 +53,15 @@ function authorizePrivatePluginRouteRequest(
 	request: Request,
 	user?: RouteCallerInput | null,
 	tokenScopes?: string[],
+	authKind?: "external" | "bearer" | "visitor" | "passkey",
 ): Response | null {
+	if (authKind === "visitor" && routeMeta.permission === undefined) {
+		return apiError(
+			"FORBIDDEN",
+			"Visitor access requires an explicit plugin route permission",
+			403,
+		);
+	}
 	const permission = routeMeta.permission ?? "plugins:manage";
 	if (!isPermission(permission)) {
 		return apiError("INVALID_PLUGIN_ROUTE", "Plugin route declares an invalid permission", 500);
@@ -64,6 +72,9 @@ function authorizePrivatePluginRouteRequest(
 		const role = toRoleLevel(user.role);
 		if (role === null) {
 			return apiError("INVALID_USER", "Authenticated user has an invalid role", 500);
+		}
+		if (authKind === "visitor" && role !== 10) {
+			return apiError("FORBIDDEN", "Visitor callers are restricted to subscriber role", 403);
 		}
 		permissionUser = { id: user.id, role };
 	} else {
@@ -93,6 +104,7 @@ export interface PluginApiRequestContext {
 	path: string;
 	request: Request;
 	user?: RouteCallerInput | null;
+	authKind?: "external" | "bearer" | "visitor" | "passkey";
 	tokenScopes?: string[];
 	invalidateContentCache?: PluginContentCacheInvalidator;
 	editorDispatch?: PluginEditorExtensionDispatch;
@@ -105,6 +117,7 @@ export async function dispatchPluginApiRequest({
 	path,
 	request,
 	user,
+	authKind,
 	tokenScopes,
 	invalidateContentCache,
 	editorDispatch,
@@ -114,7 +127,13 @@ export async function dispatchPluginApiRequest({
 	if (!routeMeta) return apiError("NOT_FOUND", "Plugin route not found", 404);
 
 	if (!routeMeta.public) {
-		const denied = authorizePrivatePluginRouteRequest(routeMeta, request, user, tokenScopes);
+		const denied = authorizePrivatePluginRouteRequest(
+			routeMeta,
+			request,
+			user,
+			tokenScopes,
+			authKind,
+		);
 		if (denied) return denied;
 	}
 	if (routeMeta.methods && !routeMeta.methods.some((allowed) => allowed === method)) {

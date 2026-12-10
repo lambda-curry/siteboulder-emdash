@@ -13,6 +13,7 @@ import { apiSuccess, handleError } from "#api/error.js";
 import { getBasePath } from "#api/public-url.js";
 import { resolveSiteTitle } from "#api/site-title.js";
 import { getAuthMode } from "#auth/mode.js";
+import { isVisitorAuthConfigured } from "#auth/visitor-auth.js";
 import { MediaRepository } from "#db/repositories/media.js";
 import { OptionsRepository } from "#db/repositories/options.js";
 
@@ -108,9 +109,10 @@ export const GET: APIRoute = async ({ locals }) => {
 		}
 
 		// Check if self-signup is enabled (any allowed domain with enabled = 1)
-		// Only relevant for passkey auth — external auth providers handle their own signup
+		// Relevant for passkey auth and managed visitor auth alongside external CMS SSO.
+		const visitorAuthEnabled = isVisitorAuthConfigured(emdash?.config);
 		let signupEnabled = false;
-		if (emdash?.db && authMode.type === "passkey") {
+		if (emdash?.db && (authMode.type === "passkey" || visitorAuthEnabled)) {
 			try {
 				const { sql } = await import("kysely");
 				const result = await sql<{ cnt: unknown }>`
@@ -131,6 +133,7 @@ export const GET: APIRoute = async ({ locals }) => {
 					coEditing: Boolean(emdash?.rooms),
 					authMode: authMode.type === "external" ? authMode.providerType : "passkey",
 					providerManagedName,
+					visitorAuthEnabled,
 					signupEnabled,
 					admin: adminBranding,
 				}
@@ -147,6 +150,7 @@ export const GET: APIRoute = async ({ locals }) => {
 					taxonomies: [],
 					authMode: "passkey",
 					providerManagedName,
+					visitorAuthEnabled,
 					signupEnabled,
 					admin: adminBranding,
 				};

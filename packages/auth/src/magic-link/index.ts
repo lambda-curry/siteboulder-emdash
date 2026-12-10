@@ -32,11 +32,24 @@ export interface MagicLinkEmailStrings {
 	ignoreNote: string;
 }
 
+export interface StructuredMagicLinkEmailPayload {
+	kind: "magic_link" | "recovery";
+	to: string;
+	token: string;
+	siteName: string;
+	locale?: string;
+	expiresInMinutes: number;
+}
+
 export interface MagicLinkConfig {
 	baseUrl: string;
 	siteName: string;
 	/** Optional email sender. When omitted, magic links cannot be sent. */
 	email?: EmailSendFn;
+	/** Optional trusted structured email sender (bypasses plugin email pipeline). */
+	sendStructuredEmail?: (payload: StructuredMagicLinkEmailPayload) => Promise<void>;
+	/** Optional eligibility predicate (e.g. reject disabled, external-linked, or elevated users). */
+	isUserEligible?: (user: User) => Promise<boolean>;
 	/** Optional localized email copy. English when omitted. */
 	emailStrings?: MagicLinkEmailStrings;
 	/** Optional BCP 47 locale of the copy; sets lang/dir on the email HTML for RTL. */
@@ -60,7 +73,7 @@ async function timingDelay(): Promise<void> {
 /**
  * Send a magic link to a user's email.
  *
- * Requires `config.email` to be set. Throws if no email sender is configured.
+ * Requires `config.email` or `config.sendStructuredEmail` to be set.
  */
 export async function sendMagicLink(
 	config: MagicLinkConfig,
@@ -68,15 +81,35 @@ export async function sendMagicLink(
 	email: string,
 	type: "magic_link" | "recovery" = "magic_link",
 ): Promise<void> {
-	if (!config.email) {
+	if (!config.email && !config.sendStructuredEmail) {
 		throw new MagicLinkError("email_not_configured", "Email is not configured");
 	}
 
 	// Find user
 	const user = await adapter.getUserByEmail(email);
-	if (!user) {
-		// Don't reveal whether user exists - add delay to match successful path timing
+	if (!user || user.disabled || (config.isUserEligible && !(await config.isUserEligible(user)))) {
+		// Don't reveal whether user exists or is ineligible - add delay to match successful path timing
 		if (config.delayWhenUnsent !== false) await timingDelay();
+		return;
+	}
+
+	if (config.sendStructuredEmail) {
+		const { token, hash } = generateTokenWithHash();
+		await adapter.createToken({
+			hash,
+			userId: user.id,
+			email: user.email,
+			type,
+			expiresAt: new Date(Date.now() + TOKEN_EXPIRY_MS),
+		});
+		await config.sendStructuredEmail({
+			kind: type,
+			to: user.email,
+			token,
+			siteName: config.siteName,
+			locale: config.emailLocale,
+			expiresInMinutes: 15,
+		});
 		return;
 	}
 
@@ -90,7 +123,7 @@ export async function sendMagicLink(
 		config.emailStrings,
 		config.emailLocale,
 	);
-	await config.email(message);
+	await config.email!(message);
 }
 
 export interface MagicLinkUrlOptions {
