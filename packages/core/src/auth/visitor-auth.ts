@@ -29,6 +29,7 @@ import type { z } from "zod";
 import { apiError } from "../api/error.js";
 import { parseBody, validate } from "../api/parse.js";
 import type { EmDashConfig } from "../astro/integration/runtime.js";
+import { isPostgres } from "../database/dialect-helpers.js";
 import type { Database } from "../database/types.js";
 
 export type VisitorAuthEmailKind = "signup" | "magic_link" | "recovery" | "invite";
@@ -223,6 +224,56 @@ async function isIncompletePendingVisitorRow(
 }
 
 /**
+ * Serialize pending-enrollment mutations per user row on PostgreSQL by taking a
+ * `FOR UPDATE` row lock on `users(id)` inside a transaction before checking
+ * `users.data`, `auth_tokens`, `oauth_accounts`, or `credentials`. Prevents
+ * PostgreSQL `READ COMMITTED` snapshot reads from racing with attempt takeover
+ * or commit. SQLite/D1/libSQL serialize writes via the single-writer lock and
+ * use single-statement atomic SQL instead.
+ */
+async function withLockedPendingUserOnPostgres<T>(
+	db: Kysely<Database>,
+	userId: string,
+	run: (
+		trx: Kysely<Database>,
+		lockedUser: { id: string; role: number; disabled: number; data: string | null } | undefined,
+	) => Promise<T>,
+): Promise<T> {
+	return db.transaction().execute(async (trx) => {
+		const lockedUser = await trx
+			.selectFrom("users")
+			.select(["id", "role", "disabled", "data"])
+			.where("id", "=", userId)
+			.forUpdate()
+			.executeTakeFirst();
+		return run(trx, lockedUser);
+	});
+}
+
+async function hasAnyConsumedReceiptForUser(
+	db: Kysely<Database>,
+	userId: string,
+): Promise<boolean> {
+	const receipt = await db
+		.selectFrom("auth_tokens")
+		.select("hash")
+		.where("user_id", "=", userId)
+		.where("type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE)
+		.executeTakeFirst();
+	return receipt !== undefined;
+}
+
+async function hasExternalOAuthLinkForUser(db: Kysely<Database>, userId: string): Promise<boolean> {
+	const ext = await db
+		.selectFrom("oauth_accounts")
+		.select("provider")
+		.where("user_id", "=", userId)
+		.where("provider", "like", "external:%")
+		.executeTakeFirst();
+	return ext !== undefined;
+}
+
+/**
  * Atomically delete an uncommitted pending visitor row ONLY if it still carries
  * the exact pending `data` payload, is an active Subscriber, has no durable
  * `consumed_visitor_enrollment` receipt, and has no `external:*` OAuth links.
@@ -234,6 +285,25 @@ async function deletePendingVisitorUserAtomically(
 	userId: string,
 	expectedData: string,
 ): Promise<void> {
+	if (isPostgres(db)) {
+		await withLockedPendingUserOnPostgres(db, userId, async (trx, locked) => {
+			if (
+				!locked ||
+				locked.role !== Role.SUBSCRIBER ||
+				locked.disabled !== 0 ||
+				locked.data !== expectedData
+			) {
+				return;
+			}
+			const [hasReceipt, hasExternal] = await Promise.all([
+				hasAnyConsumedReceiptForUser(trx, userId),
+				hasExternalOAuthLinkForUser(trx, userId),
+			]);
+			if (hasReceipt || hasExternal) return;
+			await trx.deleteFrom("users").where("id", "=", userId).execute();
+		});
+		return;
+	}
 	const deleted = await db
 		.deleteFrom("users")
 		.where("id", "=", userId)
@@ -254,7 +324,7 @@ async function deletePendingVisitorUserAtomically(
 			not(
 				exists(
 					selectFrom("oauth_accounts")
-						.select("id")
+						.select("provider")
 						.whereRef("oauth_accounts.user_id", "=", "users.id")
 						.where("oauth_accounts.provider", "like", "external:%"),
 				),
@@ -299,6 +369,37 @@ async function insertPasskeyForPendingAttempt(
 	expectedPendingData: string,
 ): Promise<boolean> {
 	const now = new Date().toISOString();
+	const transports = verified.transports.length > 0 ? JSON.stringify(verified.transports) : null;
+	if (isPostgres(db)) {
+		return withLockedPendingUserOnPostgres(db, userId, async (trx, locked) => {
+			if (
+				!locked ||
+				locked.role !== Role.SUBSCRIBER ||
+				locked.disabled !== 0 ||
+				locked.data !== expectedPendingData
+			) {
+				return false;
+			}
+			if (await hasAnyConsumedReceiptForUser(trx, userId)) return false;
+			await trx
+				.insertInto("credentials")
+				.values({
+					id: verified.credentialId,
+					user_id: userId,
+					public_key: verified.publicKey,
+					algorithm: verified.algorithm,
+					counter: verified.counter,
+					device_type: verified.deviceType,
+					backed_up: verified.backedUp ? 1 : 0,
+					transports,
+					name,
+					created_at: now,
+					last_used_at: now,
+				})
+				.execute();
+			return true;
+		});
+	}
 	const inserted = await db
 		.insertInto("credentials")
 		.columns([
@@ -325,9 +426,7 @@ async function insertPasskeyForPendingAttempt(
 					sql<number>`${verified.counter}`.as("counter"),
 					sql<string>`${verified.deviceType}`.as("device_type"),
 					sql<number>`${verified.backedUp ? 1 : 0}`.as("backed_up"),
-					sql<string | null>`${
-						verified.transports.length > 0 ? JSON.stringify(verified.transports) : null
-					}`.as("transports"),
+					sql<string | null>`${transports}`.as("transports"),
 					sql<string | null>`${name}`.as("name"),
 					sql<string>`${now}`.as("created_at"),
 					sql<string>`${now}`.as("last_used_at"),
@@ -350,6 +449,43 @@ async function insertPasskeyForPendingAttempt(
 		.returning(["id"])
 		.executeTakeFirst();
 	return inserted !== undefined;
+}
+
+async function clearStaleUncommittedCredentialsForAttempt(
+	db: Kysely<Database>,
+	userId: string,
+	expectedPendingData: string,
+): Promise<void> {
+	if (isPostgres(db)) {
+		await withLockedPendingUserOnPostgres(db, userId, async (trx, locked) => {
+			if (!locked || locked.data !== expectedPendingData) return;
+			if (await hasAnyConsumedReceiptForUser(trx, userId)) return;
+			await trx.deleteFrom("credentials").where("user_id", "=", userId).execute();
+		});
+		return;
+	}
+	await db
+		.deleteFrom("credentials")
+		.where("user_id", "=", userId)
+		.where(({ exists, selectFrom }) =>
+			exists(
+				selectFrom("users")
+					.select("id")
+					.where("users.id", "=", userId)
+					.where("users.data", "=", expectedPendingData),
+			),
+		)
+		.where(({ not, exists, selectFrom }) =>
+			not(
+				exists(
+					selectFrom("auth_tokens")
+						.select("hash")
+						.where("auth_tokens.user_id", "=", userId)
+						.where("auth_tokens.type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE),
+				),
+			),
+		)
+		.execute();
 }
 
 /**
@@ -402,6 +538,27 @@ export async function completeVisitorEnrollment(params: {
 	const deleteUncommittedCredential =
 		params.deleteUncommittedCredential ??
 		(async (userId: string, credentialId: string, expectedPendingData: string): Promise<void> => {
+			if (isPostgres(db)) {
+				await withLockedPendingUserOnPostgres(db, userId, async (trx, locked) => {
+					const hasReceipt = await hasAnyConsumedReceiptForUser(trx, userId);
+					const canDeleteByAttempt = locked?.data === expectedPendingData && !hasReceipt;
+					if (!canDeleteByAttempt) {
+						const otherCred = await trx
+							.selectFrom("credentials")
+							.select("id")
+							.where("user_id", "=", userId)
+							.where("id", "!=", credentialId)
+							.executeTakeFirst();
+						if (!otherCred) return;
+					}
+					await trx
+						.deleteFrom("credentials")
+						.where("id", "=", credentialId)
+						.where("user_id", "=", userId)
+						.execute();
+				});
+				return;
+			}
 			await db
 				.deleteFrom("credentials")
 				.where("id", "=", credentialId)
@@ -442,6 +599,26 @@ export async function completeVisitorEnrollment(params: {
 			userId: string,
 			expectedPendingData: string,
 		): Promise<boolean> => {
+			if (isPostgres(db)) {
+				return withLockedPendingUserOnPostgres(db, userId, async (trx, locked) => {
+					if (!locked || locked.disabled !== 0 || locked.data !== expectedPendingData) {
+						return false;
+					}
+					const updated = await trx
+						.updateTable("auth_tokens")
+						.set({
+							type: CONSUMED_VISITOR_ENROLLMENT_TYPE,
+							user_id: userId,
+							expires_at: RECEIPT_NO_EXPIRY,
+						})
+						.where("hash", "=", hash)
+						.where("type", "=", type)
+						.where("expires_at", ">", new Date().toISOString())
+						.returning(["hash"])
+						.executeTakeFirst();
+					return updated !== undefined;
+				});
+			}
 			const updated = await db
 				.updateTable("auth_tokens")
 				.set({
@@ -524,39 +701,65 @@ export async function completeVisitorEnrollment(params: {
 			[PENDING_VISITOR_ENROLLMENT_KEY]: tokenHash,
 			[PENDING_VISITOR_ATTEMPT_KEY]: attemptId,
 		});
-		const resumed = await db
-			.updateTable("users")
-			.set({
-				name: trimmedName ?? existingRow.name,
-				data: pendingDataJson,
-				updated_at: nowIso,
-			})
-			.where("id", "=", existingRow.id)
-			.where("role", "=", Role.SUBSCRIBER)
-			.where("disabled", "=", 0)
-			.where("data", "=", existingRow.data)
-			.where(({ not, exists, selectFrom }) =>
-				not(
-					exists(
-						selectFrom("auth_tokens")
-							.select("hash")
-							.whereRef("auth_tokens.user_id", "=", "users.id")
-							.where("auth_tokens.type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE),
-					),
-				),
-			)
-			.where(({ not, exists, selectFrom }) =>
-				not(
-					exists(
-						selectFrom("oauth_accounts")
-							.select("id")
-							.whereRef("oauth_accounts.user_id", "=", "users.id")
-							.where("oauth_accounts.provider", "like", "external:%"),
-					),
-				),
-			)
-			.returning(["id"])
-			.executeTakeFirst();
+		const resumed = isPostgres(db)
+			? await withLockedPendingUserOnPostgres(db, existingRow.id, async (trx, locked) => {
+					if (
+						!locked ||
+						locked.role !== Role.SUBSCRIBER ||
+						locked.disabled !== 0 ||
+						locked.data !== existingRow.data
+					) {
+						return undefined;
+					}
+					const [hasReceipt, hasExternal] = await Promise.all([
+						hasAnyConsumedReceiptForUser(trx, existingRow.id),
+						hasExternalOAuthLinkForUser(trx, existingRow.id),
+					]);
+					if (hasReceipt || hasExternal) return undefined;
+					return trx
+						.updateTable("users")
+						.set({
+							name: trimmedName ?? existingRow.name,
+							data: pendingDataJson,
+							updated_at: nowIso,
+						})
+						.where("id", "=", existingRow.id)
+						.returning(["id"])
+						.executeTakeFirst();
+				})
+			: await db
+					.updateTable("users")
+					.set({
+						name: trimmedName ?? existingRow.name,
+						data: pendingDataJson,
+						updated_at: nowIso,
+					})
+					.where("id", "=", existingRow.id)
+					.where("role", "=", Role.SUBSCRIBER)
+					.where("disabled", "=", 0)
+					.where("data", "=", existingRow.data)
+					.where(({ not, exists, selectFrom }) =>
+						not(
+							exists(
+								selectFrom("auth_tokens")
+									.select("hash")
+									.whereRef("auth_tokens.user_id", "=", "users.id")
+									.where("auth_tokens.type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE),
+							),
+						),
+					)
+					.where(({ not, exists, selectFrom }) =>
+						not(
+							exists(
+								selectFrom("oauth_accounts")
+									.select("provider")
+									.whereRef("oauth_accounts.user_id", "=", "users.id")
+									.where("oauth_accounts.provider", "like", "external:%"),
+							),
+						),
+					)
+					.returning(["id"])
+					.executeTakeFirst();
 		if (!resumed) {
 			if (tokenType === "email_verify") {
 				throw new SignupError("user_exists", "An account with this email already exists");
@@ -620,28 +823,7 @@ export async function completeVisitorEnrollment(params: {
 		}
 		if (!existingCred) {
 			if (!createdFresh) {
-				await db
-					.deleteFrom("credentials")
-					.where("user_id", "=", user.id)
-					.where(({ exists, selectFrom }) =>
-						exists(
-							selectFrom("users")
-								.select("id")
-								.where("users.id", "=", user.id)
-								.where("users.data", "=", pendingDataJson),
-						),
-					)
-					.where(({ not, exists, selectFrom }) =>
-						not(
-							exists(
-								selectFrom("auth_tokens")
-									.select("hash")
-									.where("auth_tokens.user_id", "=", user.id)
-									.where("auth_tokens.type", "=", CONSUMED_VISITOR_ENROLLMENT_TYPE),
-							),
-						),
-					)
-					.execute();
+				await clearStaleUncommittedCredentialsForAttempt(db, user.id, pendingDataJson);
 			}
 			if (params.beforePersistPasskey) {
 				await params.beforePersistPasskey();
