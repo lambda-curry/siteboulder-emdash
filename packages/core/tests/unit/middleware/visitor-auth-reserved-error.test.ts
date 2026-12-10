@@ -26,7 +26,11 @@ vi.mock("virtual:emdash/dialect", () => ({
 vi.mock("virtual:emdash/media-providers", () => ({ mediaProviders: [] }));
 vi.mock("virtual:emdash/plugins", () => ({ plugins: [] }));
 vi.mock("virtual:emdash/rooms", () => ({ createRoomHost: undefined }));
-vi.mock("virtual:emdash/sandbox-runner", () => ({}));
+vi.mock("virtual:emdash/sandbox-runner", () => ({
+	sandboxEnabled: false,
+	sandboxBypassed: false,
+	createSandboxRunner: null,
+}));
 vi.mock("virtual:emdash/sandboxed-plugins", () => ({ sandboxedPlugins: [] }));
 vi.mock("virtual:emdash/scheduler", () => ({ createScheduler: undefined }));
 vi.mock("virtual:emdash/storage", () => ({ createStorage: undefined }));
@@ -52,39 +56,58 @@ afterEach(() => {
 });
 
 describe("reserved managed route error isolation", () => {
-	it("returns a trusted 500 response on runtime initialization failure without invoking next() or Astro's session getter", async () => {
-		vi.spyOn(console, "error").mockImplementation(() => {});
-		createDialect.mockImplementation(() => {
-			throw new Error("D1 binding unavailable");
-		});
-		getIngressContext.mockReturnValue({
-			ingressPath: "/_emdash/api/auth/logout",
-			ingressMethod: "POST",
-			isReservedIngress: true,
-			visitorSessionId: "sess-1",
-		});
+	it.each([
+		{ method: "POST", path: "/_emdash/api/auth/logout", expectJson: true },
+		{ method: "GET", path: "/siteboulder-cms/login", expectJson: false },
+		{ method: "GET", path: "/siteboulder-cms/callback", expectJson: false },
+	])(
+		"returns a trusted 500 on runtime initialization failure for $method $path without invoking next() or Astro's session getter",
+		async ({ method, path, expectJson }) => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			createDialect.mockImplementation(() => {
+				throw new Error("D1 binding unavailable");
+			});
+			getIngressContext.mockReturnValue({
+				ingressPath: path,
+				ingressMethod: method,
+				isReservedIngress: true,
+				visitorSessionId: method === "POST" ? "sess-1" : null,
+			});
 
-		const sessionGetter = vi.fn(() => {
-			throw new Error("Astro session must not be accessed");
-		});
-		const next = vi.fn(async () => new Response("should not fall through"));
-		const url = new URL("https://community.siteboulder.com/_emdash/api/auth/logout");
-		const context = {
-			url,
-			request: new Request(url, { method: "POST" }),
-			cookies: { get: vi.fn(), set: vi.fn(), delete: vi.fn(), has: vi.fn(), headers: () => [] },
-			locals: {},
-			isPrerendered: false,
-		};
-		Object.defineProperty(context, "session", { get: sessionGetter });
+			const sessionGetter = vi.fn(() => {
+				throw new Error("Astro session must not be accessed");
+			});
+			const next = vi.fn(async () => new Response("should not fall through"));
+			const url = new URL(`https://community.siteboulder.com${path}`);
+			const context = {
+				url,
+				request: new Request(url, { method }),
+				cookies: {
+					get: vi.fn(),
+					set: vi.fn(),
+					delete: vi.fn(),
+					has: vi.fn(),
+					headers: () => [],
+				},
+				locals: {},
+				isPrerendered: false,
+			};
+			Object.defineProperty(context, "session", { get: sessionGetter });
 
-		const response = await onRequest(
-			context as unknown as Parameters<CoreMiddlewareModule["onRequest"]>[0],
-			next,
-		);
-		expect(response.status).toBe(500);
-		expect(response.headers.get("Cache-Control")).toContain("no-store");
-		expect(next).not.toHaveBeenCalled();
-		expect(sessionGetter).not.toHaveBeenCalled();
-	});
+			const response = await onRequest(
+				context as unknown as Parameters<CoreMiddlewareModule["onRequest"]>[0],
+				next,
+			);
+			expect(createDialect).toHaveBeenCalled();
+			expect(response.status).toBe(500);
+			expect(response.headers.get("Cache-Control")).toContain("no-store");
+			if (expectJson) {
+				expect(response.headers.get("Content-Type")).toContain("application/json");
+			} else {
+				expect(response.headers.get("Content-Type")).toContain("text/plain");
+			}
+			expect(next).not.toHaveBeenCalled();
+			expect(sessionGetter).not.toHaveBeenCalled();
+		},
+	);
 });
