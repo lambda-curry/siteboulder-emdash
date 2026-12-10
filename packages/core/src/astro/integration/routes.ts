@@ -45,6 +45,7 @@ type InjectRoute = (route: { pattern: string; entrypoint: string }) => void;
 interface InjectCoreRoutesOptions {
 	srcDir?: URL;
 	cloudflareDevScheduler?: boolean;
+	visitorAuth?: boolean;
 }
 
 const ROUTE_OVERRIDE_EXTENSIONS = [
@@ -1138,15 +1139,17 @@ export function injectCoreRoutes(
 		entrypoint: resolveRoute("api/setup/admin-verify.ts"),
 	});
 
-	injectRoute({
-		pattern: "/_emdash/api/setup/dev-bypass",
-		entrypoint: resolveRoute("api/setup/dev-bypass.ts"),
-	});
+	if (!options.visitorAuth) {
+		injectRoute({
+			pattern: "/_emdash/api/setup/dev-bypass",
+			entrypoint: resolveRoute("api/setup/dev-bypass.ts"),
+		});
 
-	injectRoute({
-		pattern: "/_emdash/api/auth/dev-bypass",
-		entrypoint: resolveRoute("api/auth/dev-bypass.ts"),
-	});
+		injectRoute({
+			pattern: "/_emdash/api/auth/dev-bypass",
+			entrypoint: resolveRoute("api/auth/dev-bypass.ts"),
+		});
+	}
 
 	injectRoute({
 		pattern: "/_emdash/api/setup/dev-reset",
@@ -1330,8 +1333,9 @@ export function injectBuiltinAuthRoutes(injectRoute: InjectRoute): void {
 
 /**
  * Injects the exact visitor-auth routes needed alongside external subject SSO.
- * Deliberately omits handover, OAuth consumer, dev-bypass, and signed-in
- * ambient-session passkey enrollment/deletion routes.
+ * Deliberately omits handover, OAuth consumer, and dev-bypass routes.
+ * Includes the deferred passkey register/delete routes so their explicit 403
+ * guards respond consistently if ever reached.
  */
 export function injectVisitorAuthRoutes(injectRoute: InjectRoute): void {
 	// Passkey login routes (and read-only list of own passkeys)
@@ -1348,6 +1352,22 @@ export function injectVisitorAuthRoutes(injectRoute: InjectRoute): void {
 	injectRoute({
 		pattern: "/_emdash/api/auth/passkey",
 		entrypoint: resolveRoute("api/auth/passkey/index.ts"),
+	});
+
+	// Deferred passkey enrollment/deletion endpoints (return explicit 403 under visitorAuth)
+	injectRoute({
+		pattern: "/_emdash/api/auth/passkey/register/options",
+		entrypoint: resolveRoute("api/auth/passkey/register/options.ts"),
+	});
+
+	injectRoute({
+		pattern: "/_emdash/api/auth/passkey/register/verify",
+		entrypoint: resolveRoute("api/auth/passkey/register/verify.ts"),
+	});
+
+	injectRoute({
+		pattern: "/_emdash/api/auth/passkey/[id]",
+		entrypoint: resolveRoute("api/auth/passkey/[id].ts"),
 	});
 
 	// Invite routes (admin invite issuance + visitor token redemption)

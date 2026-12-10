@@ -151,6 +151,9 @@ export function resolveAdminDist(): string {
 	return dirname(adminPath);
 }
 
+const SCRIPT_EXT_RE = /\.[cm]?[jt]sx?$/;
+const EMDASH_CORE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+
 /**
  * Check whether child is inside parent without relying on simple prefix checks.
  */
@@ -244,7 +247,48 @@ export function createVirtualModulesPlugin(options: VitePluginOptions, devServer
 		configResolved(config) {
 			viteCommand = config.command;
 		},
-		resolveId(id: string) {
+		resolveId(id: string, importer?: string) {
+			const cleanImporter = importer?.split("?", 1)[0] ?? "";
+			if (id === VIRTUAL_VISITOR_AUTH_ID) {
+				const trustedImporter =
+					cleanImporter.startsWith("\0virtual:emdash/") ||
+					(cleanImporter !== "" && isInside(EMDASH_CORE_ROOT, cleanImporter));
+				if (!trustedImporter) {
+					throw new Error(
+						"virtual:emdash/visitor-auth is restricted to trusted EmDash core modules",
+					);
+				}
+				return RESOLVED_VIRTUAL_VISITOR_AUTH_ID;
+			}
+			const visitorEntrypoint = resolvedConfig.visitorAuth?.entrypoint;
+			if (visitorEntrypoint && cleanImporter && visitorEntrypoint.startsWith(".")) {
+				const projectRoot = fileURLToPath(astroConfig.root);
+				const resolvedEntry = resolve(projectRoot, visitorEntrypoint);
+				const entryDir = dirname(resolvedEntry);
+				const normalizedEntryNoExt = resolvedEntry.replace(SCRIPT_EXT_RE, "");
+				const candidateResolved = id.startsWith(".")
+					? resolve(dirname(cleanImporter), id.split("?", 1)[0] ?? id)
+					: isAbsolute(id)
+						? (id.split("?", 1)[0] ?? id)
+						: null;
+				if (
+					candidateResolved &&
+					(candidateResolved === resolvedEntry ||
+						candidateResolved.replace(SCRIPT_EXT_RE, "") === normalizedEntryNoExt)
+				) {
+					const trustedEntryImporter =
+						cleanImporter.startsWith("\0virtual:emdash/") ||
+						isInside(EMDASH_CORE_ROOT, cleanImporter) ||
+						isInside(entryDir, cleanImporter) ||
+						isInside(resolve(projectRoot, "src/pages/siteboulder-cms"), cleanImporter) ||
+						cleanImporter === resolve(projectRoot, "src/worker.ts");
+					if (!trustedEntryImporter) {
+						throw new Error(
+							"Managed visitor-auth runtime module cannot be imported by authored source",
+						);
+					}
+				}
+			}
 			if (id === VIRTUAL_ADMIN_LOADER_ID) return RESOLVED_ADMIN_LOADER_ID;
 			if (id === RESOLVED_ADMIN_ENTRY_ID) return id;
 			if (id === VIRTUAL_CONFIG_ID) {
@@ -273,9 +317,6 @@ export function createVirtualModulesPlugin(options: VitePluginOptions, devServer
 			}
 			if (id === VIRTUAL_AUTH_ID) {
 				return RESOLVED_VIRTUAL_AUTH_ID;
-			}
-			if (id === VIRTUAL_VISITOR_AUTH_ID) {
-				return RESOLVED_VIRTUAL_VISITOR_AUTH_ID;
 			}
 			if (id === VIRTUAL_AUTH_PROVIDERS_ID) {
 				return RESOLVED_VIRTUAL_AUTH_PROVIDERS_ID;

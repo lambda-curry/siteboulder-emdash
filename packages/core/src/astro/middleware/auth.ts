@@ -44,7 +44,11 @@ import { hasScope, TRANSFER_SCOPES } from "../../auth/api-tokens.js";
 import { getAuthMode, type ExternalAuthMode } from "../../auth/mode.js";
 import { startUserSession } from "../../auth/start-user-session.js";
 import type { AuthResult, ExternalAuthConfig } from "../../auth/types.js";
-import { isEligibleVisitorUser, isVisitorAuthActive } from "../../auth/visitor-auth.js";
+import {
+	isEligibleVisitorUser,
+	isVisitorAuthActive,
+	isVisitorAuthConfigured,
+} from "../../auth/visitor-auth.js";
 import { getRegistryConfigInput } from "../../registry/config.js";
 import { resolveSessionUser } from "../session-user.js";
 import type { EmDashHandlers } from "../types.js";
@@ -250,11 +254,28 @@ export const onRequest = defineMiddleware(async (context, next) => {
 	// This prevents cross-origin form submissions and fetch requests from malicious sites.
 	if (isPublicApiRoute) {
 		const method = context.request.method.toUpperCase();
+		const isNativeAdmin = context.request.headers.get("x-siteboulder-native-admin") === "1";
+		const exactPublicPath = stripTrailingSlash(pathname);
+		if (
+			isNativeAdmin &&
+			isVisitorAuthConfigured(context.locals.emdash?.config) &&
+			(exactPublicPath.startsWith("/_emdash/api/auth/signup/") ||
+				exactPublicPath.startsWith("/_emdash/api/auth/magic-link/") ||
+				exactPublicPath.startsWith("/_emdash/api/auth/passkey/") ||
+				exactPublicPath === "/_emdash/api/auth/invite/accept" ||
+				exactPublicPath === "/_emdash/api/auth/invite/register-options" ||
+				exactPublicPath === "/_emdash/api/auth/invite/complete")
+		) {
+			return apiError(
+				"FORBIDDEN",
+				"Visitor authentication routes are not available on the CMS admin origin",
+				403,
+			);
+		}
 		if (
 			isUnsafeMethod(method) &&
 			!isCsrfExemptPublicRoute(pathname) // OAuth protocol endpoints — cross-origin by design
 		) {
-			const isNativeAdmin = context.request.headers.get("x-siteboulder-native-admin") === "1";
 			const publicOrigin =
 				!isNativeAdmin && isVisitorAuthActive(context.locals.emdash?.config)
 					? context.locals.emdash!.config.visitorAuth!.publicOrigin!
@@ -512,13 +533,14 @@ async function handleEmDashAuth(
 		}
 
 		// When managed visitorAuth coexists with subject-mode CMS SSO, allow ONLY
-		// the exact visitor-authenticated auth API endpoints on non-native-admin
-		// requests (never admin UI, CMS APIs, snapshot, or MCP).
+		// the exact visitor-authenticated auth API endpoints on non-native-admin,
+		// non-CMS-credentialed requests (never admin UI, CMS APIs, snapshot, or MCP).
 		const exactPathname = stripTrailingSlash(pathname);
 		const method = context.request.method.toUpperCase();
 		const isNativeAdmin = context.request.headers.get("x-siteboulder-native-admin") === "1";
 		if (
 			!isNativeAdmin &&
+			!hasExternalCmsCredential(context, authMode) &&
 			isSubjectIdentityMode(authMode.config) &&
 			isVisitorAuthActive(emdash.config) &&
 			VISITOR_AUTH_API_ROUTES.has(exactPathname)
@@ -562,6 +584,35 @@ async function handleEmDashAuth(
 	}
 
 	return handlePasskeyAuth(context, next, emdash, isApiRoute);
+}
+
+function hasExternalCmsCredential(
+	context: Parameters<Parameters<typeof defineMiddleware>[0]>[0],
+	authMode: ReturnType<typeof getAuthMode>,
+): boolean {
+	const ingress = virtualGetIngressContext?.();
+	if (ingress?.cmsToken || ingress?.cmsAssertion) return true;
+	if (
+		(ingress?.authorization ?? context.request.headers.get("authorization") ?? "")
+			.toLowerCase()
+			.startsWith("bearer ")
+	) {
+		return true;
+	}
+	if (context.request.headers.get("x-siteboulder-cms-assertion")) return true;
+	if (
+		authMode.type === "external" &&
+		authMode.config &&
+		typeof authMode.config === "object" &&
+		"credentialCookie" in authMode.config &&
+		typeof authMode.config.credentialCookie === "string" &&
+		authMode.config.credentialCookie &&
+		!context.isPrerendered &&
+		context.cookies.get(authMode.config.credentialCookie) !== undefined
+	) {
+		return true;
+	}
+	return false;
 }
 
 /**
@@ -614,7 +665,7 @@ async function handlePluginRouteAuth(
 		!(import.meta.env.DEV && devServer) &&
 		isSubjectIdentityMode(authMode.config)
 	) {
-		if (isNativeAdmin) {
+		if (isNativeAdmin || hasExternalCmsCredential(context, authMode)) {
 			if (isPublicPluginApiRoute(pathname, emdash)) {
 				return next();
 			}
@@ -698,8 +749,7 @@ async function handlePublicRouteAuth(
 	const mode = getAuthMode(context.locals.emdash?.config);
 	if (mode.type === "external" && !import.meta.env.DEV && isSubjectIdentityMode(mode.config)) {
 		const isNativeAdmin = context.request.headers.get("x-siteboulder-native-admin") === "1";
-		const ingress = virtualGetIngressContext?.();
-		if (isNativeAdmin || ingress?.cmsToken || ingress?.cmsAssertion) {
+		if (isNativeAdmin || hasExternalCmsCredential(context, mode)) {
 			await identifyLinkedSubject(context, mode);
 			return next();
 		}

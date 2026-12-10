@@ -783,6 +783,7 @@ export function emdash(config: EmDashConfig = {}): AstroIntegration {
 				injectCoreRoutes(injectRoute, {
 					srcDir: astroConfig.srcDir,
 					cloudflareDevScheduler: command === "dev" && usesCloudflareAdapter,
+					visitorAuth: Boolean(resolvedConfig.visitorAuth?.entrypoint),
 				});
 
 				// Inject routes from pluggable auth providers (authProviders config)

@@ -39,7 +39,8 @@ import { OptionsRepository } from "#db/repositories/options.js";
 
 import { sessionUnavailableError } from "../../../../session-user.js";
 
-export const POST: APIRoute = async ({ request, locals, session, cookies }) => {
+export const POST: APIRoute = async (context) => {
+	const { request, locals, cookies } = context;
 	const { emdash } = locals;
 
 	if (!emdash?.db) {
@@ -50,6 +51,17 @@ export const POST: APIRoute = async ({ request, locals, session, cookies }) => {
 	if (visitorAuth && !isVisitorAuthActive(emdash.config)) {
 		return visitorAuthUnavailableError();
 	}
+	if (
+		visitorAuth &&
+		(typeof virtualPersistSession !== "function" || typeof virtualRevokeSession !== "function")
+	) {
+		return apiError(
+			"SESSION_STORE_UNAVAILABLE",
+			"Managed visitor session store is unavailable",
+			500,
+		);
+	}
+	const session = visitorAuth ? undefined : context.session;
 	if (!visitorAuth && !session) return sessionUnavailableError();
 
 	try {
@@ -94,19 +106,15 @@ export const POST: APIRoute = async ({ request, locals, session, cookies }) => {
 			return apiError("UNAUTHORIZED", "Authentication failed", 401);
 		}
 
-		if (
-			visitorAuth &&
-			typeof virtualPersistSession === "function" &&
-			typeof virtualRevokeSession === "function"
-		) {
+		if (visitorAuth) {
 			const cookieName = virtualConfig?.sessionCookieName ?? "__Host-sbo-session";
 			await startUserSession(emdash.db, undefined, user.id, {
 				cookies,
 				cookieName,
 				oldSessionId:
 					virtualGetIngressContext?.()?.visitorSessionId ?? cookies.get(cookieName)?.value ?? null,
-				persistSession: virtualPersistSession,
-				revokeSession: virtualRevokeSession,
+				persistSession: virtualPersistSession!,
+				revokeSession: virtualRevokeSession!,
 			});
 		} else {
 			await startUserSession(emdash.db, session, user.id);

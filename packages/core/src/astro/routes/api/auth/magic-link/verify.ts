@@ -22,6 +22,7 @@ import virtualConfig from "virtual:emdash/config";
 import {
 	consumeAuthPostBody as virtualConsumeAuthPostBody,
 	getIngressContext as virtualGetIngressContext,
+	getQueryToken as virtualGetQueryToken,
 	persistSession as virtualPersistSession,
 	revokeSession as virtualRevokeSession,
 } from "virtual:emdash/visitor-auth";
@@ -45,7 +46,10 @@ import { sessionUnavailableError } from "../../../../session-user.js";
 
 export const GET: APIRoute = async ({ url, redirect, locals }) => {
 	const visitorAuth = isVisitorAuthConfigured(locals?.emdash?.config);
-	const token = url.searchParams.get("token");
+	const token = visitorAuth
+		? (virtualGetQueryToken?.("/_emdash/api/auth/magic-link/verify") ??
+			url.searchParams.get("token"))
+		: url.searchParams.get("token");
 
 	if (visitorAuth) {
 		const landingPath = getVisitorMagicLinkLandingPath(locals?.emdash?.config);
@@ -79,7 +83,8 @@ export const GET: APIRoute = async ({ url, redirect, locals }) => {
 	return redirect(`/_emdash/admin/login/magic-link?${confirmUrl.toString()}`);
 };
 
-export const POST: APIRoute = async ({ request, locals, session, cookies }) => {
+export const POST: APIRoute = async (context) => {
+	const { request, locals, cookies } = context;
 	const { emdash } = locals;
 
 	if (!emdash?.db) {
@@ -90,6 +95,17 @@ export const POST: APIRoute = async ({ request, locals, session, cookies }) => {
 	if (visitorAuth && !isVisitorAuthActive(emdash.config)) {
 		return visitorAuthUnavailableError();
 	}
+	if (
+		visitorAuth &&
+		(typeof virtualPersistSession !== "function" || typeof virtualRevokeSession !== "function")
+	) {
+		return apiError(
+			"SESSION_STORE_UNAVAILABLE",
+			"Managed visitor session store is unavailable",
+			500,
+		);
+	}
+	const session = visitorAuth ? undefined : context.session;
 	if (!visitorAuth && !session) return sessionUnavailableError();
 
 	try {
@@ -119,19 +135,15 @@ export const POST: APIRoute = async ({ request, locals, session, cookies }) => {
 			}
 		});
 
-		if (
-			visitorAuth &&
-			typeof virtualPersistSession === "function" &&
-			typeof virtualRevokeSession === "function"
-		) {
+		if (visitorAuth) {
 			const cookieName = virtualConfig?.sessionCookieName ?? "__Host-sbo-session";
 			await startUserSession(emdash.db, undefined, user.id, {
 				cookies,
 				cookieName,
 				oldSessionId:
 					virtualGetIngressContext?.()?.visitorSessionId ?? cookies.get(cookieName)?.value ?? null,
-				persistSession: virtualPersistSession,
-				revokeSession: virtualRevokeSession,
+				persistSession: virtualPersistSession!,
+				revokeSession: virtualRevokeSession!,
 			});
 		} else {
 			await startUserSession(emdash.db, session, user.id);

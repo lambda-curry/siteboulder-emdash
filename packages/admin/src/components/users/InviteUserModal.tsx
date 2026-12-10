@@ -16,6 +16,7 @@ import { HelpLabel } from "../FieldHelpLabel.js";
 import { useRolesConfig } from "./useRolesConfig.js";
 
 const DEFAULT_ROLE = 30; // Author
+const SUBSCRIBER_ROLE = 10; // Subscriber
 
 /** The address check the server applies to an invite (Zod's `z.email()`). */
 const EMAIL_PATTERN =
@@ -40,6 +41,8 @@ export interface InviteUserModalProps {
 	error?: unknown;
 	/** When set, shows a copy-link view instead of the form (no email provider) */
 	inviteUrl?: string | null;
+	/** Restrict invitations to the Subscriber role (managed visitor-auth mode). */
+	visitorAuthOnly?: boolean;
 	onOpenChange: (open: boolean) => void;
 	onInvite: (email: string, role: number) => void;
 }
@@ -52,13 +55,16 @@ export function InviteUserModal({
 	isSending,
 	error,
 	inviteUrl,
+	visitorAuthOnly = false,
 	onOpenChange,
 	onInvite,
 }: InviteUserModalProps) {
 	const { t } = useLingui();
 	const { roles, roleLabels } = useRolesConfig();
+	const defaultRole = visitorAuthOnly ? SUBSCRIBER_ROLE : DEFAULT_ROLE;
+	const availableRoles = visitorAuthOnly ? roles.filter((r) => r.value === SUBSCRIBER_ROLE) : roles;
 	const [email, setEmail] = React.useState("");
-	const [role, setRole] = React.useState(DEFAULT_ROLE);
+	const [role, setRole] = React.useState(defaultRole);
 	const [copied, setCopied] = React.useState(false);
 	const [copyError, setCopyError] = React.useState(false);
 	const [submitted, setSubmitted] = React.useState(false);
@@ -72,13 +78,13 @@ export function InviteUserModal({
 	React.useEffect(() => {
 		if (open) {
 			setEmail("");
-			setRole(DEFAULT_ROLE);
+			setRole(defaultRole);
 			setCopied(false);
 			setCopyError(false);
 			setSubmitted(false);
 			setSentEmail(null);
 		}
-	}, [open]);
+	}, [open, defaultRole]);
 
 	const trimmedEmail = email.trim();
 	// The address typed and the one sent, as they stood when the answer came back. A new
@@ -115,11 +121,11 @@ export function InviteUserModal({
 		}
 		setSubmitted(true);
 		setSentEmail(trimmedEmail);
-		onInvite(trimmedEmail, role);
+		onInvite(trimmedEmail, visitorAuthOnly ? SUBSCRIBER_ROLE : role);
 	};
 
 	// The invite link can't be shown again, so only Done or Escape may dismiss it.
-	const unsaved = inviteUrl ? true : trimmedEmail !== "" || role !== DEFAULT_ROLE;
+	const unsaved = inviteUrl ? true : trimmedEmail !== "" || role !== defaultRole;
 
 	const handleCopyUrl = async () => {
 		if (!inviteUrl) return;
@@ -202,11 +208,12 @@ export function InviteUserModal({
 									}
 									aria-label={t`Role`}
 									className="w-full"
-									value={role.toString()}
-									onValueChange={(v) => v !== null && setRole(parseInt(v, 10))}
+									value={(visitorAuthOnly ? SUBSCRIBER_ROLE : role).toString()}
+									onValueChange={(v) => v !== null && !visitorAuthOnly && setRole(parseInt(v, 10))}
 									items={roleLabels}
+									disabled={visitorAuthOnly}
 								>
-									{roles.map((r) => (
+									{availableRoles.map((r) => (
 										<Select.Option key={r.value} value={r.value.toString()}>
 											<div>
 												<div>{r.label}</div>
