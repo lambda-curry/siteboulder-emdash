@@ -28,6 +28,7 @@ import { inviteCreateBody } from "#api/schemas.js";
 import { resolveSiteTitle } from "#api/site-title.js";
 import { getSiteBaseUrl } from "#api/site-url.js";
 import {
+	cleanupStalePendingVisitorUser,
 	isVisitorAuthActive,
 	isVisitorAuthConfigured,
 	visitorAuthUnavailableError,
@@ -78,6 +79,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
 			"EmDash";
 
 		if (visitorAuth) {
+			await cleanupStalePendingVisitorUser(emdash.db, adapter, body.email);
 			const mailGrant = virtualGetAuthMailGrant?.("/_emdash/api/auth/invite") ?? null;
 			const publicOrigin = emdash.config.visitorAuth!.publicOrigin!;
 			const emailLocale = resolveEmailLocale(siteOptions.get("emdash:locale"), request);

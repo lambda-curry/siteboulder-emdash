@@ -99,7 +99,7 @@ export const POST: APIRoute = async (context) => {
 			challengeStore,
 		);
 
-		if (visitorAuth && !(await isEligibleVisitorUser(adapter, user))) {
+		if (visitorAuth && !(await isEligibleVisitorUser(adapter, user, emdash.db))) {
 			return apiError("UNAUTHORIZED", "Authentication failed", 401);
 		}
 		if (user.disabled) {

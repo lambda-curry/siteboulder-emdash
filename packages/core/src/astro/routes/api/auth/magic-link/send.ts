@@ -127,7 +127,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
 					baseUrl,
 					siteName,
 					emailLocale,
-					isUserEligible: (candidate) => isEligibleVisitorUser(adapter, candidate),
+					isUserEligible: (candidate) => isEligibleVisitorUser(adapter, candidate, emdash.db),
 					sendStructuredEmail: (payload) => virtualSendAuthEmail!(payload, mailGrant!),
 					delayWhenUnsent: !deferred,
 				}

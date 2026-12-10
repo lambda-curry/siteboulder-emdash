@@ -61,7 +61,7 @@ export const POST: APIRoute = async ({ request, params, locals }) => {
 		}
 
 		if (visitorAuth) {
-			if (!(await isEligibleVisitorUser(adapter, targetUser))) {
+			if (!(await isEligibleVisitorUser(adapter, targetUser, emdash.db))) {
 				return apiError(
 					"FORBIDDEN",
 					"Recovery links can only be sent to active visitor Subscriber accounts",
@@ -95,7 +95,7 @@ export const POST: APIRoute = async ({ request, params, locals }) => {
 					baseUrl: emdash.config.visitorAuth!.publicOrigin!,
 					siteName,
 					emailLocale,
-					isUserEligible: (candidate) => isEligibleVisitorUser(adapter, candidate),
+					isUserEligible: (candidate) => isEligibleVisitorUser(adapter, candidate, emdash.db),
 					sendStructuredEmail: (payload) => sendEmail(payload, mailGrant),
 				},
 				adapter,

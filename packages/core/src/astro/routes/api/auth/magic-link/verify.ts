@@ -119,7 +119,7 @@ export const POST: APIRoute = async (context) => {
 		const adapter = createKyselyAdapter(emdash.db);
 		const user = await verifyMagicLink(adapter, body.token);
 
-		if (visitorAuth && !(await isEligibleVisitorUser(adapter, user))) {
+		if (visitorAuth && !(await isEligibleVisitorUser(adapter, user, emdash.db))) {
 			return apiError("FORBIDDEN", "This account cannot sign in with a magic link", 403);
 		}
 		if (user.disabled) {
