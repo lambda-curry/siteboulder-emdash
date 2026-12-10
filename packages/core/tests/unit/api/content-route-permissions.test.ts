@@ -333,5 +333,67 @@ describe("content route — publishedAt / createdAt permission gate", () => {
 				}),
 			);
 		});
+
+		it("emits x-emdash-saved-rev and x-emdash-saved-draft-rev from this write only, never reread fallbacks", async () => {
+			const handleContentGetForWrite = vi.fn().mockResolvedValue(ownedItem);
+			const handleContentUpdate = vi
+				.fn()
+				.mockResolvedValueOnce({
+					success: true,
+					savedDraftRevisionId: "own-draft-rev",
+					data: {
+						item: { id: "c1", draftRevisionId: "reread-draft-rev", liveRevisionId: "live-rev-1" },
+						_rev: "reread-rev",
+					},
+				})
+				.mockResolvedValueOnce({
+					success: true,
+					saved: { rev: "own-rev", data: { title: "Pure" }, slug: "c1" },
+					savedDraftRevisionId: "own-draft-2",
+					data: {
+						item: { id: "c1", draftRevisionId: "reread-draft-2", liveRevisionId: "live-rev-1" },
+						_rev: "reread-rev-2",
+					},
+				});
+
+			const mixedReq = new Request("http://localhost/_emdash/api/content/post/c1", {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ data: { title: "Mixed" }, seo: { title: "SEO" } }),
+			});
+			const mixedRes = await updateContent({
+				params: { collection: "post", id: "c1" },
+				request: mixedReq,
+				locals: {
+					emdash: { handleContentUpdate, handleContentGetForWrite, db },
+					user: makeUser(Role.AUTHOR),
+				},
+				cache: makeCache(),
+			} as Parameters<typeof updateContent>[0]);
+
+			expect(mixedRes.status).toBe(200);
+			expect(mixedRes.headers.get("x-emdash-saved-rev")).toBeNull();
+			expect(mixedRes.headers.get("x-emdash-saved-draft-rev")).toBe("own-draft-rev");
+			expect(mixedRes.headers.get("x-emdash-live-rev")).toBe("live-rev-1");
+
+			const pureReq = new Request("http://localhost/_emdash/api/content/post/c1", {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ data: { title: "Pure" } }),
+			});
+			const pureRes = await updateContent({
+				params: { collection: "post", id: "c1" },
+				request: pureReq,
+				locals: {
+					emdash: { handleContentUpdate, handleContentGetForWrite, db },
+					user: makeUser(Role.AUTHOR),
+				},
+				cache: makeCache(),
+			} as Parameters<typeof updateContent>[0]);
+
+			expect(pureRes.status).toBe(200);
+			expect(pureRes.headers.get("x-emdash-saved-rev")).toBe("own-rev");
+			expect(pureRes.headers.get("x-emdash-saved-draft-rev")).toBe("own-draft-2");
+		});
 	});
 });

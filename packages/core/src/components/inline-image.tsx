@@ -375,11 +375,13 @@ export function InlineImageToolbar({
 	editor,
 	uiRoot,
 	scrollTarget,
+	managedHost = false,
 	onReplaced,
 }: {
 	editor: Editor;
 	uiRoot: HTMLElement;
 	scrollTarget: HTMLElement | undefined;
+	managedHost?: boolean;
 	onReplaced: () => void;
 }) {
 	const [mode, setMode] = React.useState<"controls" | "alt">("controls");
@@ -618,6 +620,7 @@ export function InlineImageToolbar({
 					label="Replace image"
 					current={{ provider: image.provider, mediaId: image.mediaId }}
 					fromToolbar
+					libraryOnly={managedHost}
 					onChoose={replace}
 					onClose={(reason) => (reason === "blur" ? setReplacing(false) : closeReplace())}
 				/>

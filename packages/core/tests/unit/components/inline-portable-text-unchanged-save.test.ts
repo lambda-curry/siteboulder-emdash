@@ -62,6 +62,7 @@ describe("inline Portable Text editor saves", () => {
 	});
 
 	afterEach(async () => {
+		delete (document as unknown as Record<symbol, unknown>)[Symbol.for("emdash.entrySaveQueues")];
 		await act(async () => root.unmount());
 		container.remove();
 		delete actGlobal.IS_REACT_ACT_ENVIRONMENT;
@@ -284,5 +285,121 @@ describe("inline Portable Text editor saves", () => {
 
 		await blur(editable);
 		expect(puts).toHaveLength(0);
+	});
+
+	it("skips duplicate pagehide PUT while an in-flight keepalive save covers the document, warns and retries if edited mid-save", async () => {
+		let resolvePut!: (res: Response) => void;
+		const initCalls: Array<RequestInit | undefined> = [];
+		const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (init?.method === "PUT") {
+				initCalls.push(init);
+				puts.push({
+					url,
+					body: typeof init.body === "string" ? JSON.parse(init.body) : init.body,
+				});
+				if (puts.length === 1) {
+					return new Promise<Response>((resolve) => {
+						resolvePut = resolve;
+					});
+				}
+			}
+			return Promise.resolve(
+				new Response(JSON.stringify({ data: { _rev: "reread-stale" } }), {
+					status: 200,
+					headers: { "Content-Type": "application/json", "x-emdash-saved-rev": "2:own" },
+				}),
+			);
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		await act(async () => {
+			root.render(
+				React.createElement(InlinePortableTextEditor, {
+					value: structuredClone(storedBody),
+					collection: "posts",
+					entryId: "entry-1",
+					field: "body",
+					rev: "1:start",
+				}),
+			);
+		});
+		const editable = container.querySelector<HTMLElement>(".ProseMirror")!;
+
+		await act(async () => {
+			editorOf(editable).commands.insertContentAt(1, "First. ");
+		});
+		await blur(editable);
+		expect(puts).toHaveLength(1);
+		expect(initCalls[0]?.keepalive).toBe(true);
+		expect(puts[0]!.body).toMatchObject({ _rev: "1:start" });
+
+		// pagehide for the exact same document does not send a colliding duplicate PUT
+		await act(async () => window.dispatchEvent(new Event("pagehide")));
+		expect(puts).toHaveLength(1);
+		const safeUnload = new Event("beforeunload", { cancelable: true });
+		window.dispatchEvent(safeUnload);
+		expect(safeUnload.defaultPrevented).toBe(false);
+
+		// Making a newer edit while the first save is still in flight triggers both a retry and beforeunload guard
+		await act(async () => {
+			editorOf(editable).commands.insertContentAt(1, "Second. ");
+		});
+		await blur(editable);
+		expect(puts).toHaveLength(1);
+		const dirtyUnload = new Event("beforeunload", { cancelable: true });
+		window.dispatchEvent(dirtyUnload);
+		expect(dirtyUnload.defaultPrevented).toBe(true);
+
+		resolvePut(
+			new Response(JSON.stringify({ data: { _rev: "reread-wrong" } }), {
+				status: 200,
+				headers: { "Content-Type": "application/json", "x-emdash-saved-rev": "1:next" },
+			}),
+		);
+		await vi.waitFor(() => expect(puts).toHaveLength(2));
+		expect(puts[1]!.body).toMatchObject({ _rev: "1:next" });
+	});
+
+	it("emits nested error.details from failed PUT responses", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const saveEvents: Array<Record<string, unknown>> = [];
+		const onSave = (e: Event) =>
+			saveEvents.push((e as CustomEvent).detail as Record<string, unknown>);
+		document.addEventListener("emdash:save", onSave);
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () =>
+				Response.json(
+					{
+						error: {
+							code: "EXISTING_EDITORIAL_DRAFT",
+							message: "Has editorial draft",
+							details: { existingDraftId: "d-1" },
+						},
+					},
+					{ status: 409 },
+				),
+			),
+		);
+
+		try {
+			const editable = await mount();
+			await act(async () => {
+				editorOf(editable).commands.insertContentAt(1, "Edited. ");
+			});
+			await blur(editable);
+			await vi.waitFor(() =>
+				expect(
+					saveEvents.some(
+						(d) =>
+							d.state === "error" &&
+							(d.details as { existingDraftId?: string } | undefined)?.existingDraftId === "d-1",
+					),
+				).toBe(true),
+			);
+		} finally {
+			document.removeEventListener("emdash:save", onSave);
+		}
 	});
 });

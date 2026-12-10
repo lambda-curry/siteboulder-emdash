@@ -665,6 +665,7 @@ function stashSortValue(
 	row: Record<string, unknown>,
 	sortColumn: string | undefined,
 	rawValues: Record<string, SortCursorValue> = {},
+	options?: { skipEditRev?: boolean },
 ): void {
 	if (sortColumn !== undefined && sortColumn in row) {
 		rawValues[sortColumn] = sortCursorValue(row[sortColumn]);
@@ -675,7 +676,9 @@ function stashSortValue(
 		configurable: false,
 		writable: false,
 	});
-	stashEditRev(data, row);
+	if (!options?.skipEditRev) {
+		stashEditRev(data, row);
+	}
 }
 
 function stashEditRev(data: Record<string, unknown>, row: Record<string, unknown>): void {
@@ -781,6 +784,7 @@ function revisionEntry(
 	parsed: Record<string, unknown>,
 	booleanFields: ReturnType<typeof parseFoldedBooleanFields>,
 	sortColumn?: string,
+	options?: { skipEditRev?: boolean },
 ) {
 	const systemData: Record<string, unknown> = {};
 	for (const [key, mappedKey] of Object.entries(INCLUDE_IN_DATA)) {
@@ -807,7 +811,7 @@ function revisionEntry(
 		slug,
 		...mapRevisionData(parsed, booleanFields),
 	};
-	stashSortValue(data, row, sortColumn);
+	stashSortValue(data, row, sortColumn, undefined, options);
 	return {
 		id: shouldPrefixRev ? `${revLocale}/${revSlug}` : revSlug,
 		slug,
@@ -2443,10 +2447,15 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 
 					const revData = revRow.rows[0];
 					if (revData) {
+						// Another write between the outer entry lookup and this revision read moves the row's
+						// version ahead of `revisionId`; skip stamping the newer row's token onto older content.
+						const staleEditRev = rowStr(row, "draft_revision_id") !== revisionId;
 						const revEntry = revisionEntry(
 							row,
 							JSON.parse(revData.data),
 							parseFoldedBooleanFields(row),
+							undefined,
+							staleEditRev ? { skipEditRev: true } : undefined,
 						);
 						// SEO is not revisioned — it comes from the content row's
 						// joined _emdash_seo columns, not the revision snapshot.

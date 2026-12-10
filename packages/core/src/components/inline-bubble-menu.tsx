@@ -451,11 +451,13 @@ const NO_ALIGNMENT: ReturnType<typeof selectionAlignment> = { unavailable: true 
 export function InlineBubbleMenu({
 	editor,
 	uiRoot,
+	managedHost = false,
 	onImageReplaced,
 	comment,
 }: {
 	editor: Editor;
 	uiRoot: HTMLElement;
+	managedHost?: boolean;
 	onImageReplaced: () => void;
 	/** Shown while the visual editing toolbar takes comments on this field. */
 	comment?: { label: string; onClick: () => void };
@@ -715,6 +717,7 @@ export function InlineBubbleMenu({
 				editor={editor}
 				uiRoot={uiRoot}
 				scrollTarget={scrollTarget}
+				managedHost={managedHost}
 				onReplaced={onImageReplaced}
 			/>
 		</InlineUiRootContext.Provider>

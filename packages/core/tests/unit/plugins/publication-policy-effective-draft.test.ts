@@ -177,4 +177,28 @@ describe("publication policy effective draft", () => {
 		expect(result).toMatchObject({ success: false, error: { code: "CONFLICT" } });
 		expect(revisionRead).not.toHaveBeenCalled();
 	});
+
+	it("reports savedDraftRevisionId without saved on mixed draft and seo updates", async () => {
+		await db
+			.updateTable("_emdash_collections")
+			.set({ has_seo: 1 })
+			.where("slug", "=", "post")
+			.execute();
+		const item = await repo.create({
+			type: "post",
+			slug: "mixed-update",
+			status: "draft",
+			data: { approval_status: "approved" },
+		});
+		const result = await runtime.handleContentUpdate("post", item.id, {
+			data: { approval_status: "pending" },
+			seo: { title: "SEO Override" },
+		});
+
+		expect(result.success).toBe(true);
+		if (!result.success) throw new Error("Expected success");
+		const stored = await repo.findById("post", item.id);
+		expect(result.saved).toBeUndefined();
+		expect(result.savedDraftRevisionId).toBe(stored?.draftRevisionId);
+	});
 });

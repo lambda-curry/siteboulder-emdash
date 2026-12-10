@@ -5361,17 +5361,14 @@ export class EmDashRuntime {
 		if (hydrated.success) {
 			// Only the draft path knows its own write: the column handler reads the row again after
 			// writing, outside a transaction on D1, so that read can include another write.
-			if (stagedWrite && !liveMetaTouched) {
-				return {
-					...hydrated,
-					liveContentChanged,
-					saved: stagedWrite,
-					...(stagedDraftRevisionId !== undefined
-						? { savedDraftRevisionId: stagedDraftRevisionId }
-						: {}),
-				};
-			}
-			return { ...hydrated, liveContentChanged };
+			return {
+				...hydrated,
+				liveContentChanged,
+				...(stagedWrite && !liveMetaTouched ? { saved: stagedWrite } : {}),
+				...(stagedDraftRevisionId !== undefined
+					? { savedDraftRevisionId: stagedDraftRevisionId }
+					: {}),
+			};
 		}
 		return hydrated;
 	}
