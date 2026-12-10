@@ -1419,6 +1419,12 @@ export const onRequest = defineMiddleware(async (context, next) => {
 				console.error("EmDash middleware error:", error);
 				const configurationError = runtimeConfigurationErrorResponse(error, publicPath);
 				if (configurationError) return configurationError;
+				if (
+					isVisitorAuthConfigured(config) &&
+					(Boolean(ingress?.isReservedIngress) || isEmDashRoute || isAdminOrCmsPath)
+				) {
+					throw error;
+				}
 			}
 
 			// Ask the adapter for a request-scoped db. When it returns one, we stash

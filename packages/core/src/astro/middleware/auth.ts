@@ -538,6 +538,24 @@ async function handleEmDashAuth(
 		const exactPathname = stripTrailingSlash(pathname);
 		const method = context.request.method.toUpperCase();
 		const isNativeAdmin = context.request.headers.get("x-siteboulder-native-admin") === "1";
+		const isDeferredVisitorPasskeyRoute =
+			exactPathname === "/_emdash/api/auth/passkey/register/options" ||
+			exactPathname === "/_emdash/api/auth/passkey/register/verify" ||
+			((method === "DELETE" || method === "PATCH") &&
+				exactPathname.startsWith("/_emdash/api/auth/passkey/"));
+		if (
+			!isNativeAdmin &&
+			!hasExternalCmsCredential(context, authMode) &&
+			isSubjectIdentityMode(authMode.config) &&
+			isVisitorAuthConfigured(emdash.config) &&
+			isDeferredVisitorPasskeyRoute
+		) {
+			return apiError(
+				"FORBIDDEN",
+				"Signed-in passkey management is not enabled in visitor authentication mode",
+				403,
+			);
+		}
 		if (
 			!isNativeAdmin &&
 			!hasExternalCmsCredential(context, authMode) &&
