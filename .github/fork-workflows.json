@@ -1,0 +1,127 @@
+{
+	"repository": "lambda-curry/siteboulder-emdash",
+	"policy": [
+		"Site Boulder fork of emdash-cms/emdash. Every file in .github/workflows/ is listed here with the state it must have on this fork and why.",
+		"Upstream workflow files stay byte-identical. A disabled workflow is turned off on GitHub with `gh workflow disable`, which is keyed to the file path, leaves no diff, and survives upstream merges.",
+		"A new or renamed upstream workflow arrives ACTIVE. After every upstream sync, run `node .github/scripts/fork-workflows.mjs` before landing and again right after; it fails on any workflow file or active workflow missing from this list.",
+		"Keep a workflow only if it checks code this fork changes or ships. Disable upstream governance, triage, CLA, translation, publication and release automation, jobs that need upstream's GitHub App secrets (APP_ID/APP_PRIVATE_KEY) or apps (pkg-pr-new), and redundant schedules."
+	],
+	"workflows": {
+		".github/workflows/ci.yml": {
+			"state": "active",
+			"reason": "Typecheck, lint, unit/integration/smoke/e2e tests. Guards every fork change (auth, plugins, sandbox)."
+		},
+		".github/workflows/format.yml": {
+			"state": "active",
+			"reason": "Format check. With Auto Format — Apply disabled, a failure means run `pnpm format` (outside any .t3 path) and push."
+		},
+		".github/workflows/env-types.yml": {
+			"state": "active",
+			"reason": "Fails when committed emdash-env.d.ts files drift from core. Read-only; the Apply half is disabled, so regenerate with `node scripts/env-types.mjs`."
+		},
+		".github/workflows/query-counts.yml": {
+			"state": "active",
+			"reason": "Logged-out query-count and Worker startup regression check. Fork changes touch the auth middleware on the public hot path. Regenerate snapshots with `node scripts/query-counts.mjs --update`."
+		},
+		".github/workflows/security-analysis.yml": {
+			"state": "active",
+			"reason": "CodeQL and zizmor. Real security signal; never disable to hide inherited alerts. Its push to main is what creates the baseline that PR alerts are diffed against."
+		},
+		".github/workflows/visual.yml": {
+			"state": "active",
+			"reason": "Admin visual regression check for core/admin changes we ship."
+		},
+		".github/workflows/visual-report.yml": {
+			"state": "active",
+			"reason": "Reporter for the kept Visual Regression check: publishes diff images to the visual-snapshots branch and a sticky PR comment using only GITHUB_TOKEN. Acts only on drift."
+		},
+		".github/workflows/fork-workflows.yml": {
+			"state": "active",
+			"reason": "Fork-owned. Runs the workflow audit when workflow files or this manifest change, so an upstream sync cannot land a new or renamed workflow unlisted."
+		},
+		".github/workflows/approval.yml": {
+			"state": "disabled",
+			"reason": "Upstream maintainer-approval governance (GOVERNANCE.md roster). pull_request_target, blocked by default on public repos since 2026-12-02 (startup_failure); also 6-hourly schedule."
+		},
+		".github/workflows/cla.yml": {
+			"state": "disabled",
+			"reason": "Upstream CLA Assistant; jobs gated to upstream's repository_id. pull_request_target startup_failure."
+		},
+		".github/workflows/pr-triage.yml": {
+			"state": "disabled",
+			"reason": "Upstream PR template/label maintenance bot (labels and comments). pull_request_target startup_failure."
+		},
+		".github/workflows/query-counts-label.yml": {
+			"state": "disabled",
+			"reason": "Labels/comments PRs that change query counts for upstream review. pull_request_target startup_failure. The Query Counts check itself stays active."
+		},
+		".github/workflows/lunaria.yml": {
+			"state": "disabled",
+			"reason": "Upstream translation-status comment bot. pull_request_target startup_failure."
+		},
+		".github/workflows/proposal-discussions.yml": {
+			"state": "disabled",
+			"reason": "Upstream design-proposal Discussion sync. pull_request_target startup_failure; also runs on push to main."
+		},
+		".github/workflows/ci-run.yml": {
+			"state": "disabled",
+			"reason": "Lets upstream triagers approve CI for outside-fork PRs via the ci:run label. pull_request_target; fork PRs are same-repo branches and need no approval."
+		},
+		".github/workflows/pr-sweep.yml": {
+			"state": "disabled",
+			"reason": "Upstream 6-hourly stale-PR sweep that comments and labels."
+		},
+		".github/workflows/dependabot-approve.yml": {
+			"state": "disabled",
+			"reason": "Auto-approves upstream Dependabot PRs with upstream's GitHub App token. Runs (skipped) on every fork PR."
+		},
+		".github/workflows/auto-format-apply.yml": {
+			"state": "disabled",
+			"reason": "Pushes formatting fixes to PR branches with upstream's GitHub App token, which the fork does not hold (fails at 'Generate app token')."
+		},
+		".github/workflows/env-types-apply.yml": {
+			"state": "disabled",
+			"reason": "Pushes regenerated env types with upstream's GitHub App token, which the fork does not hold."
+		},
+		".github/workflows/query-counts-apply.yml": {
+			"state": "disabled",
+			"reason": "Pushes regenerated query-count snapshots with upstream's GitHub App token, which the fork does not hold."
+		},
+		".github/workflows/visual-apply.yml": {
+			"state": "disabled",
+			"reason": "/accept-baselines comment command; pushes with upstream's GitHub App token, which the fork does not hold. Commit accepted baselines from the Visual Regression artifact instead."
+		},
+		".github/workflows/auto-extract.yml": {
+			"state": "disabled",
+			"reason": "Commits extracted Lingui catalogs to main with upstream's GitHub App token. Upstream translation automation; fork takes catalogs from upstream syncs."
+		},
+		".github/workflows/release-action-bundle.yml": {
+			"state": "disabled",
+			"reason": "Rebuilds upstream's release GitHub Action for Dependabot PRs only (skipped on every fork PR)."
+		},
+		".github/workflows/release-action-bundle-apply.yml": {
+			"state": "disabled",
+			"reason": "Pushes the rebuilt release-action bundle with upstream's GitHub App token."
+		},
+		".github/workflows/release.yml": {
+			"state": "disabled",
+			"reason": "Changesets versioning and npm publish of emdash packages on push to main. The fork does not publish to npm and lacks the App token."
+		},
+		".github/workflows/preview-releases.yml": {
+			"state": "disabled",
+			"reason": "Publishes pkg.pr.new previews. The pkg-pr-new GitHub App is not installed on the fork (fails 404); Site Boulder consumes the fork from source."
+		},
+		".github/workflows/sync-skills.yml": {
+			"state": "disabled",
+			"reason": "Called by Release to push skills to upstream's public skills repo with upstream's App token."
+		},
+		".github/workflows/sync-templates.yml": {
+			"state": "disabled",
+			"reason": "Called by Release to push starter templates to upstream's templates repo with upstream's App token."
+		},
+		".github/workflows/co-editing-gates.yml": {
+			"state": "disabled",
+			"reason": "Nightly 9-job co-editing fuzz (up to 120 min per job) that opens an issue on failure. The fork does not change co-editing; PR-level CI already runs the rooms unit tests."
+		}
+	}
+}
